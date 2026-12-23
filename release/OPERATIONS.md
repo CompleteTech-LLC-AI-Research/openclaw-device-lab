@@ -85,18 +85,101 @@ Record the prospective parent, exact sorted paths, scope, authenticated recheck
 and time outside Git before edits. `control.py manifest` creates a new private
 review candidate from that pinned intent, never an approval. The manifest lists
 all source paths, modes, lengths and SHA-256 digests. `verify` requires an empty
-index. Record the outcomes after the checks. No inherited parent is supported.
+index and unborn `main` with no refs in this mode. Leave both parent-proof
+variables unset. The first tree still accepts only the original path grammar.
+Record all outcomes, including refusals, unsuccessful attempts and skips.
 
-Only after independent acceptance and a fresh identity/refs recheck may the
-human integrator use `control.py stage` with the approved pins, signing enabled
-and exclusive access. It refuses a mixed index, stages literal paths only and
-checks the actual staged blobs. Keep hooks as reviewed source. In the human's
-signing environment use `commit.gpgSign=true`, `-S`, and a one-command
-`-c core.hooksPath=release/hooks` for the reviewed Conventional Commit. Do not
-bypass hooks. A setting is not a signature: verify the resulting commit with
-`git verify-commit` against the approved signer and compare the signed tree to
-the manifest before any delivery. Recheck ownership, immutable private identity,
-parent, refs and **every** effective destination at each delivery. Stop on drift.
+## Separately reviewed successor (local, unpushed main only)
+
+Never rerun bootstrap, import history again or initialize another repository.
+The ledger, event encoding, replay, external head and single-writer discipline
+are unchanged. For **every** acceptance the operator independently checks the
+reviewer's actual model family against the author's, including provider aliases;
+different strings do not establish independence. No physical/device authority
+is available. Author acceptance and separate release-control review are both
+required. Nothing below is dispatch, signing or delivery permission.
+
+Only the operator supplies private inputs and authenticates their exact byte
+pins out of band. Use the four variables above plus `LAB_PARENT_PROOF` and
+`LAB_PARENT_PROOF_PIN`. No private input, receipt, backup, name or allocation
+number belongs in Git. Use new private filenames and `common.save` encoding
+(compact sorted JSON plus one LF); pins hash the actual file including LF.
+
+1. **Before edits**, pin the successor intent outside Git. Its exact fields are:
+   - `recorded` (UTC), `parent` (full approved object ID), `branch`
+     (`refs/heads/main`), `refs` (that one full name mapped to `parent`), and
+     `hooks` (unchanged effective `git config --path --get core.hooksPath`).
+   - `identity`: SHA-256 of the exact UTF-8 `Name <email>` bytes without LF or
+     timestamp, identical for effective author and committer. `signer`: SHA-256
+     of the independently approved parent signer's canonical fingerprint bytes.
+   - `recheck` with `remoteRefs` (empty array) and `destination`: positive
+     numeric repository `id` and `owner` ID, `full_name`, `private` and
+     `verifiedByNameAndId` true, `default_branch` main, `clone_url`,
+     `intendedFetch` and `intendedPush` identical. Verify all private identity,
+     ownership, permissions and remote state independently; Git checks only
+     local observations, including the sole origin's effective URLs.
+   - `paths`: **complete** resulting tree; `changes`: **only** additions and
+     edits. Both are sorted, unique literal file lists. No deletion or rename.
+     Only the two hook files, `.gitignore`, `release/control.py`,
+     `release/test_control.py`, `release/OPERATIONS.md` and individually
+     reviewed source under `measurement/`, `grading/` or `openclaw/` can
+     change. Keep all other parent files byte-identical. No blanket grants.
+     Include any required `.gitignore` edit in both reviews: reopen each
+     ancestor, re-ignore its children, then unignore the exact file, e.g.
+     `!/grading/`, `/grading/*`, `!/grading/rubric.py` on separate lines.
+     Never force-add. Use ordinary UTF-8 files (0644; tracked hooks 0755).
+2. The independent **external offline gate** verifies the signed parent and
+   exact tree against the approved signer and trust store, including validity,
+   revocation and signer identity, and rechecks the intent, branch, all refs,
+   identity, private destination and installed hooks. Only after acceptance
+   issue and separately authenticate the parent proof: `intent` (intent file
+   pin), `parent`, `tree` (Git tree object ID), `signer`, `signature` VERIFIED,
+   `verdict` ACCEPT, `issued` and `expires` (UTC, after intent, at most 120 s
+   apart). Renew by rechecking, never by extending a stale receipt. The proof
+   binds the full intent, not approval of the proposed bytes. The gate also
+   requires native `git verify-commit` success each time; exit status alone
+   cannot identify the approved signer. Use audited offline Git, verifier,
+   configuration and PATH, no automatic key lookup or repository-supplied
+   verifier. No network lookup is a substitute for the independent checkpoint.
+3. With exclusive access and independently authenticated gate and dependency
+   bytes, use `control.py manifest` for a new private candidate. Compare the
+   entire result (including parent, intent pin, file set, modes, lengths and
+   SHA-256) independently before exporting `LAB_MANIFEST_PIN` and running
+   `verify`. These require the complete parent index, not an empty or mixed
+   index. Only a separately authorized human may then use `stage`; it adds
+   just the literal changes and checks every staged blob. On any failure stop
+   and reconcile the index; do not assume a failed stage changed nothing.
+
+### Hook handoff and recovery
+
+Keep the previously approved `core.hooksPath` **unchanged** throughout. Never
+redirect, disable or bypass either hook. Under exclusive access, first verify
+and save a private, restorable copy of the original pair, modes, control files,
+index and ref checkpoint. Verify the replacement pair and all gate dependencies
+independently before use. For `release/hooks` in the tree the reviewed files
+replace the old ones there. For a separate installation, the old pair may stay
+through `stage`; replace both with the exact approved executable bytes at that
+same location before `index`. Use complete executable replacements, not edits
+in place. No concurrent Git operation is safe during the switch. Check the
+installed pair before invoking anything. The old pair is not a successor gate.
+
+Require `control.py index` and both configured hooks. Each hook authenticates
+the manifest pin and runs the staged, approved common and control modules in
+isolated Python, not a worktree import. Both recheck the whole tree and index;
+`commit-msg` also checks the actual Conventional Commit message. The installed
+launchers and interpreter remain external trust roots. For a failed handoff,
+freeze writes, verify the unchanged parent/refs and account for every byte;
+restore the verified old pair, modes, files and index at their original paths
+only if no intervening change would be lost. Recheck all bytes and refs. Hold
+on ambiguity or any new commit; never reset history or reuse an approval.
+
+For either mode, require signing enabled and an independently authorized human
+signing step with both hooks active. A hook or setting is **not** a signature.
+Before any further action the operator must verify the actual new signature and
+approved signer, sole expected parent (none on first tree), exact signed tree,
+identity, refs and destinations. The native tests use disposable repositories,
+a tree in place of a commit and a fixture-only verifier response; they verify
+neither a live signer nor private remote state.
 
 The Git allowlist and default archive exclusions are defense in depth, not a
 packaging process. Keep prompt kits, transcripts, credentials, auth state,

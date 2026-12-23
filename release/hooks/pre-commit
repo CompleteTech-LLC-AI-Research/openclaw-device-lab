@@ -1,3 +1,44 @@
 #!/bin/sh
 set -eu
-exec python3.13 -BEs release/control.py index
+# Both installed hooks are externally authenticated. Never import worktree code.
+exec python3.13 -IBS - "$@" <<'PY'
+import hashlib, json, os, subprocess, sys, types
+from pathlib import Path
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def staged(*args):
+    return subprocess.check_output(['git', '--no-replace-objects', '--literal-pathspecs', *args],
+                                   stderr=subprocess.PIPE,
+                                   env=dict(os.environ, GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1'))
+
+
+try:
+    raw = Path(os.environ['LAB_MANIFEST']).read_bytes()
+    if sha(raw) != os.environ['LAB_MANIFEST_PIN'] or len(sys.argv) > 2:
+        sys.exit('HOLD: unapproved gate')
+    rows = json.loads(raw)['files']
+    modules = {}
+    for name in ('common', 'control'):
+        path = 'release/' + name + '.py'
+        row, = [r for r in rows if r['path'] == path]
+        record, end = staged('ls-files', '--stage', '-v', '-z', '--', path).split(b'\0')
+        tag, mode, oid, stage, filename = record.split()
+        if (tag, mode, stage, filename, end) != (b'H', b'100644', b'0', path.encode(), b''):
+            sys.exit('HOLD: unsafe staged gate')
+        data = staged('cat-file', 'blob', oid)
+        if row != dict(path=path, mode='100644', bytes=len(data), sha256=sha(data)):
+            sys.exit('HOLD: unapproved staged gate')
+        modules[name] = compile(data, path, 'exec')
+except (KeyError, OSError, ValueError, TypeError, SyntaxError, subprocess.SubprocessError):
+    sys.exit('HOLD: cannot authenticate staged gate')
+
+for name, code in modules.items():
+    module = sys.modules[name] = types.ModuleType(name)
+    exec(code, vars(module))
+sys.argv = ['control.py', 'index'] + ['--message-file=' + arg for arg in sys.argv[1:]]
+sys.modules['common'].cli(lambda: sys.modules['control'].main(Path.cwd()))
+PY
