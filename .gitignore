@@ -1,0 +1,20 @@
+# New source paths require a reviewed change to this allowlist.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/release/
+/release/*
+!/release/OPERATIONS.md
+!/release/common.py
+!/release/ledger.py
+!/release/evidence.py
+!/release/routes.py
+!/release/control.py
+!/release/test_ledger.py
+!/release/test_routes.py
+!/release/test_control.py
+!/release/hooks/
+/release/hooks/*
+!/release/hooks/pre-commit
+!/release/hooks/commit-msg
