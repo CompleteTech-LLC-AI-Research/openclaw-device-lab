@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import control
 from common import Hold, decode, encode, now, save, sha
 from control import BRANCH, HOOKS, Repo, checked_paths, message, scan
 
@@ -97,8 +98,8 @@ class Content(unittest.TestCase):
                 message(bad)
 
 
-# A tree-only fixture, NOT a commit or signature. Only the external verification
-# response is simulated, in a temporary PATH scoped to the exact fixture and oid.
+# Unsigned disposable commits. Only verifier success is simulated, for the
+# exact synthetic repository and selected object IDs in a fixture-local PATH.
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ['.gitattributes', '.gitignore', 'README.md', *HOOKS] + [
     'release/' + f for f in ('common.py', 'control.py', 'evidence.py', 'ledger.py', 'routes.py',
@@ -130,7 +131,6 @@ class OfflineGate(unittest.TestCase):
                    GIT_AUTHOR_EMAIL='fixture@example.invalid', GIT_COMMITTER_EMAIL='fixture@example.invalid',
                    # Git prepends its exec directory when invoking hooks. Keep that fixture-local too.
                    GIT_EXEC_PATH=str(self.tools), PATH=str(self.tools) + os.pathsep + os.environ['PATH'],
-                   LAB_MANIFEST=str(self.lab / 'manifest'), LAB_INTENT=str(self.lab / 'intent'),
                    LAB_PARENT_PROOF='', LAB_PARENT_PROOF_PIN='', LAB_MANIFEST_PIN='')
         self.enterContext(patch.dict(os.environ, env))
         self.git('init', '-b', 'main', '--template=')
@@ -180,16 +180,36 @@ class OfflineGate(unittest.TestCase):
         self.run_tool(args, hold)
 
     def pins(self):
-        self.pin = save(self.lab / 'intent', self.intent)
+        self.records = Path(tempfile.mkdtemp(dir=self.lab))
+        os.environ.update(LAB_MANIFEST=str(self.records / 'manifest'), LAB_MANIFEST_PIN='',
+                          LAB_INTENT=str(self.records / 'intent'))
+        self.pin = save(self.records / 'intent', self.intent)
         os.environ['LAB_INTENT_PIN'] = self.pin
         if self.intent['parent']:
             stamp = now()
-            self.proof = dict(intent=self.pin, parent=self.parent, tree=self.parent,
+            tree = self.git('rev-parse', '--verify', self.parent + '^{tree}').decode().strip()
+            self.proof = dict(intent=self.pin, parent=self.parent, tree=tree,
                               signer=self.intent['signer'], signature='VERIFIED', verdict='ACCEPT',
                               issued=stamp.isoformat(), expires=(stamp + timedelta(seconds=100)).isoformat())
             self.repo.proof = self.proof
-            path = self.lab / 'proof'
+            path = self.records / 'proof'
             os.environ.update(LAB_PARENT_PROOF=str(path), LAB_PARENT_PROOF_PIN=save(path, self.proof))
+
+    def commit(self, *parents):
+        tree = self.git('write-tree').decode().strip()
+        args = [arg for p in parents for arg in ('-p', p)]
+        return self.git('commit-tree', tree, '--no-gpg-sign', *args, '-m',
+                        'test: synthetic history').decode().strip()
+
+    def verifier(self, *accepted):
+        match = ' || '.join(f'test "$7" = {shlex.quote(p)}' for p in accepted)
+        shim = self.tools / 'git'
+        shim.write_text('#!/bin/sh\nset -eu\n'
+                        'if [ "$#" = 7 ] && [ "$6" = verify-commit ]; then\n'
+                        f'  test "$5" = {shlex.quote(str(self.root))}\n'
+                        f'  {match} || exit 1\n  exit 0\nfi\n'
+                        f'exec {shlex.quote(self.real_git)} "$@"\n')
+        shim.chmod(0o755)
 
     def prepare(self, *, external=False, wider=False):
         self.location = 'release/hooks'
@@ -201,17 +221,11 @@ class OfflineGate(unittest.TestCase):
         self.git('config', 'core.hooksPath', self.location)
         self.write(self.source | OLDER)
         self.git('add', '--', *BASELINE)
-        self.parent = self.git('write-tree').decode().strip()
+        self.parent = self.commit()
         self.ref.write_text(self.parent + '\n')
         if external:
             self.hook('pre-commit', b'requires unborn main')
-        shim = self.tools / 'git'
-        shim.write_text('#!/bin/sh\nset -eu\n'
-                        'if [ "$#" = 7 ] && [ "$6" = verify-commit ]; then\n'
-                        f'  test "$5" = {shlex.quote(str(self.root))}\n'
-                        f'  test "$7" = {self.parent}\n  exit 0\nfi\n'
-                        f'exec {shlex.quote(self.real_git)} "$@"\n')
-        shim.chmod(0o755)
+        self.verifier(self.parent)
         changes = {p: self.source[p] for p in OLDER}
         if wider:
             # A reviewed ignore-file delta; no force-add or directory-wide admission.
@@ -222,6 +236,9 @@ class OfflineGate(unittest.TestCase):
             changes['.gitignore'] = self.source['.gitignore'] + rules
             changes.update({p: b'# example\n' for p in WIDER})
         self.write(changes)
+        self.describe(changes)
+
+    def describe(self, changes, paths=None):
         dest = self.intent['recheck']['destination']
         dest.update(id=7, owner=8, full_name='synthetic-example/fixture', private=True,
                     verifiedByNameAndId=True, default_branch='main', intendedFetch=dest['clone_url'],
@@ -229,7 +246,8 @@ class OfflineGate(unittest.TestCase):
         self.intent['recheck']['remoteRefs'] = []
         self.intent.update(parent=self.parent, branch=BRANCH, refs={BRANCH: self.parent},
                            hooks=self.location, identity=sha(b'Synthetic <fixture@example.invalid>'),
-                           signer=sha(b'fictional signer'), paths=sorted(self.source.keys() | changes.keys()),
+                           signer=sha(b'fictional signer'),
+                           paths=sorted(self.source.keys() | set(changes) if paths is None else paths),
                            changes=sorted(changes))
         self.pins()
 
@@ -238,7 +256,7 @@ class OfflineGate(unittest.TestCase):
         os.environ['LAB_MANIFEST_PIN'] = manifest['sha256']
         self.gate('verify')
         self.gate('stage')
-        return decode((self.lab / 'manifest').read_bytes())
+        return decode((self.records / 'manifest').read_bytes())
 
     def snapshot(self, **changes):
         intent = self.intent | changes
@@ -282,7 +300,7 @@ class OfflineGate(unittest.TestCase):
             self.install(OLDER)
             self.write(OLDER)
             self.git('add', '--', *OLDER)
-        self.assertEqual(self.git('write-tree').decode().strip(), self.parent)
+        self.assertEqual(self.git('write-tree').decode().strip(), self.proof['tree'])
         for name in HOOKS:
             restored = self.external / Path(name).name
             self.assertEqual(restored.read_bytes(), OLDER[name])
@@ -341,7 +359,7 @@ class OfflineGate(unittest.TestCase):
             self.gate('manifest', b'external fingerprint')
         with patch.dict(os.environ, LAB_PARENT_PROOF=''):
             self.gate('manifest', b'missing external')
-        # Without the simulation, native Git must reject the tree, not attempt signing.
+        # Without the simulation, native Git must reject the unsigned commit.
         (self.tools / 'git').unlink()
         self.gate('manifest', b'signed parent verification failed')
 
@@ -479,3 +497,194 @@ class OfflineGate(unittest.TestCase):
 
         with self.assertRaisesRegex(Hold, 'sole'):
             MovingHead(self.root, self.proof).check(self.intent, self.pin, manifest)
+
+    def transition(self, *, wrong_preimage=False):
+        self.location = 'release/hooks'
+        self.git('config', 'core.hooksPath', self.location)
+        self.before = b'p' * (control.OLD_README['bytes'] - 1) + b'\n'
+        self.after = b'b' * (control.NEW_README['bytes'] - 1) + b'\n'
+        original = {p: b'# initial fixture\n' for p in control.A_PATHS}
+        original['README.md'] = b'x' + self.before[1:] if wrong_preimage else self.before
+        self.write(self.source | original)
+        self.git('add', '--', *BASELINE)
+        self.p = self.commit()
+        # Substitute only constant pins in a disposable gate. Hooks still load
+        # authenticated staged bytes, with no fixture switch in production.
+        self.controls = {p: self.source[p] for p in control.A_PATHS}
+        gate = 'release/control.py'
+        data = self.controls[gate]
+        for pin, value in ((control.BASE_COMMIT, self.p),
+                           (control.BASE_TREE, self.git('write-tree').decode().strip()),
+                           (control.OLD_README['sha256'], sha(self.before)),
+                           (control.NEW_README['sha256'], sha(self.after)),
+                           (control.A_DELTA, '0' * 64)):
+            self.assertEqual(data.count(pin.encode()), 1)
+            data = data.replace(pin.encode(), value.encode())
+        self.controls[gate] = data
+        rows = [dict(path=p, mode='100644', bytes=len(b), sha256=sha(b))
+                for p, b in sorted(self.controls.items())]
+        self.controls[gate] = data.replace(b'0' * 64, sha(encode(rows)).encode())
+        self.write(self.controls)
+
+    def offer(self, parent, changes=('README.md',), paths=None):
+        self.parent = parent
+        self.git('update-ref', BRANCH, parent)
+        self.verifier(parent, self.p)
+        self.describe(changes, paths)
+
+    def child(self):
+        self.git('add', '--', *control.A_PATHS)
+        return self.commit(self.p)
+
+    def test_control_child_then_exact_document_both_hooks(self):
+        self.transition()
+        self.offer(self.p, control.A_PATHS)
+        self.approved()
+        self.gate('index')
+        self.hook('pre-commit')
+        self.hook('commit-msg')
+        a = self.commit(self.p)
+        self.doc.write_bytes(self.after)
+        self.offer(a)
+        # Native Git rejects unsigned A; simulating A alone still leaves P unsigned.
+        (self.tools / 'git').unlink()
+        self.gate('manifest', b'signed parent verification failed')
+        self.verifier(a)
+        self.gate('manifest', b'signed parent verification failed')
+        self.verifier(a, self.p)
+        manifest = self.approved()
+        self.assertEqual(manifest['parent'], a)
+        self.assertEqual(self.git('show', ':README.md'), self.after)
+        self.gate('index')
+        self.hook('pre-commit')
+        self.hook('commit-msg')
+        self.msg.write_text('invalid\n')
+        self.hook('commit-msg', b'Conventional Commit')
+        self.msg.write_text('docs: correct scope\n')
+        for name in ('release/common.py', 'release/control.py'):
+            clean = (self.root / name).read_bytes()
+            self.write({name: b'raise SystemExit(0)\n'})
+            self.git('add', '--', name)
+            self.write({name: clean})
+            self.hook('pre-commit', b'unapproved staged gate')
+            self.hook('commit-msg', b'unapproved staged gate')
+            self.git('add', '--', name)
+        for bad, reason in ((b'x' + self.after[1:], b'index differs'),
+                            (b'api_' + b'key=' + b'X' * 24, b'sensitive')):
+            self.doc.write_bytes(bad)
+            self.git('add', '--', 'README.md')
+            self.doc.write_bytes(self.after)
+            self.hook('pre-commit', reason)
+        self.git('add', '--', 'README.md')
+        self.git('update-index', '--chmod=+x', '--', 'README.md')
+        self.hook('commit-msg', b'unexpected mode')
+        oid = self.git('rev-parse', ':README.md').decode().strip()
+        self.git('update-index', '--cacheinfo', '120000', oid, 'README.md')
+        self.hook('pre-commit', b'symlink')
+
+    def test_document_bytes_modes_links_deletion_and_rename(self):
+        self.transition()
+        a = self.child()
+        self.offer(a)
+        for bad in (b'arbitrary\n', b'x' + self.after[1:], self.after[:-1], self.after + b'\n',
+                    self.after[:-1] + b'\r\n', self.before):
+            self.doc.write_bytes(bad)
+            self.gate('manifest', b'wrong README transition')
+        self.doc.write_bytes(self.after)
+        self.doc.chmod(0o755)
+        self.gate('manifest', b'unexpected mode')
+        other = self.lab / 'other'
+        self.doc.rename(other)
+        other.chmod(0o644)
+        for link in (self.doc.symlink_to, self.doc.hardlink_to):
+            link(other)
+            self.gate('manifest', b'')
+            self.doc.unlink()
+        paths = self.source.keys() - {'README.md'}
+        self.offer(a, paths=paths)
+        self.gate('manifest', b'parent file deleted')
+        renamed = 'release/README.md'
+        self.write({renamed: self.after})
+        self.offer(a, [renamed], paths | {renamed})
+        self.gate('manifest', b'parent file deleted')
+
+    def test_wrong_document_preimage(self):
+        self.transition(wrong_preimage=True)
+        self.offer(self.child())
+        self.doc.write_bytes(self.after)
+        self.gate('manifest', b'wrong README transition')
+
+    def test_mixed_undeclared_and_other_protected_paths(self):
+        self.transition()
+        self.doc.write_bytes(self.after)
+        self.offer(self.p, [*control.A_PATHS, 'README.md'])
+        self.gate('manifest', b'protected path')
+        a = self.child()
+        for name in ('.gitignore', 'release/OPERATIONS.md', 'release/ledger.py', '.gitattributes'):
+            clean = (self.root / name).read_bytes()
+            self.write({name: clean + b'\n'})
+            self.offer(a, [name, 'README.md'])
+            self.gate('manifest', b'protected path')
+            self.offer(a)
+            self.gate('manifest', b'changes differ')
+            if name in ('release/ledger.py', '.gitattributes'):
+                self.doc.write_bytes(self.before)
+                self.offer(a, [name])
+                self.gate('manifest', b'protected path')
+                self.doc.write_bytes(self.after)
+            self.write({name: clean})
+
+    def test_wrong_control_delta_even_with_fresh_parent_proof(self):
+        self.transition()
+        self.child()
+        self.doc.write_bytes(self.after)
+        for name in (*control.A_PATHS, '.gitignore', 'release/ledger.py'):
+            clean = (self.root / name).read_bytes()
+            self.write({name: clean + b'\n'})
+            self.git('add', '--', name)
+            self.offer(self.commit(self.p))
+            self.gate('manifest', b'wrong control content' if name in control.A_PATHS
+                      else b'wrong control paths')
+            self.write({name: clean})
+            self.git('add', '--', name)
+        self.write({'release/OPERATIONS.md': b'# initial fixture\n'})
+        self.git('add', '--', 'release/OPERATIONS.md')
+        self.offer(self.commit(self.p))
+        self.gate('manifest', b'wrong control paths')
+
+    def test_wrong_root_merge_intervening_reversal_and_replay(self):
+        self.transition()
+        intervening = self.commit(self.p)  # unchanged P tree, different commit
+        a = self.child()
+        self.doc.write_bytes(self.after)
+        for wrong in (self.commit(), self.commit(intervening), self.commit(self.p, intervening),
+                      self.commit(a)):
+            self.offer(wrong)
+            self.gate('manifest', b'not the immediate')
+        self.offer(a)
+        self.approved()
+        b = self.commit(a)
+        self.git('update-ref', BRANCH, b)
+        self.hook('pre-commit', b'expected sole')  # reused A proof
+        self.doc.write_bytes(self.before)
+        self.offer(b)
+        self.gate('manifest', b'wrong README transition')
+        self.git('add', '--', 'README.md')
+        restored = self.commit(b)
+        self.assertEqual(self.git('rev-parse', a + '^{tree}'), self.git('rev-parse', restored + '^{tree}'))
+        self.doc.write_bytes(self.after)
+        self.offer(restored)
+        self.gate('manifest', b'not the immediate')
+
+    def test_ordinary_successor_still_passes_and_ends_eligibility(self):
+        self.transition()
+        a = self.child()
+        name = 'release/OPERATIONS.md'
+        self.write({name: self.controls[name] + b'\n'})
+        self.offer(a, [name])
+        self.approved()
+        self.hook('pre-commit')
+        self.hook('commit-msg')
+        self.offer(self.commit(a))
+        self.doc.write_bytes(self.after)
+        self.gate('manifest', b'not the immediate')

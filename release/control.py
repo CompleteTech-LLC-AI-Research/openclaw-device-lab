@@ -46,6 +46,17 @@ SOURCE = re.compile(r'(?:measurement|grading|openclaw)/(?:[A-Za-z0-9_][A-Za-z0-9
                     r'[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*')
 
 
+# One content transition. These are source pins, not authorization or a future commit ID.
+BASE_COMMIT = 'bb419465c2f3a22cc8d6b37cf4c3a75c07cec1bd'
+BASE_TREE = '6f0b347b0c352730ff9001dec5ff09cecea8dbe1'
+A_PATHS = ('release/OPERATIONS.md', 'release/control.py', 'release/test_control.py')
+A_DELTA = '77f5c5fa31721cad4c8b55675a4eb9a9282c852062eacd0c599be0c911410d87'
+OLD_README = dict(path='README.md', mode='100644', bytes=867,
+                  sha256='c6231bc0be8abf5fa531f72ed1d96f9b699799b113b605fc0f4f9cd8695d0306')
+NEW_README = dict(path='README.md', mode='100644', bytes=2307,
+                  sha256='111010cd87e289abf57b48bc2817f5c26e4de4b19fbbbce8b99f8d127349caad')
+
+
 def checked_paths(paths, *, successor=False):
     require(type(paths) is list and paths and all(type(s) is str for s in paths))
     require(paths == sorted(set(paths)), 'need sorted unique paths')
@@ -174,6 +185,30 @@ class Repo:
         require(any(installed == [row for row in rows if row['path'] in HOOKS] for rows in trees),
                 'unreviewed or mixed hooks')
 
+    def readme_transition(self, parent, old, rows):
+        # successor() already verified the signed, externally pinned parent and tree.
+        require(old.get('README.md') == OLD_README and NEW_README in rows,
+                'wrong README transition')
+        require(self.git('cat-file', '-t', parent) == b'commit\n' and
+                self.git('rev-list', '--parents', '-1', parent, '--') ==
+                f'{parent} {BASE_COMMIT}\n'.encode(), 'not the immediate control successor')
+        self.git('verify-commit', BASE_COMMIT)
+        require(self.git('rev-parse', '--verify', BASE_COMMIT + '^{tree}') ==
+                (BASE_TREE + '\n').encode(), 'wrong control base tree')
+        delta = self.git('diff-tree', '-r', '--no-commit-id', '--no-renames', '--no-ext-diff',
+                         '--no-textconv', '--name-status', '-z', BASE_COMMIT, parent, '--')
+        require(delta == b''.join(b'M\0' + p.encode() + b'\0' for p in A_PATHS),
+                'wrong control paths')
+        # Bind all three modified entries, including this module. Zero only the
+        # embedded digest in its own input; the real manifest is never normalized.
+        gate = 'release/control.py'
+        data = self.git('cat-file', 'blob', parent + ':' + gate)
+        pin = A_DELTA.encode()
+        require(data.count(pin) == 1 and sha(data) == old[gate]['sha256'], 'wrong control source')
+        masked = entry(gate, data.replace(pin, b'0' * 64), old[gate]['mode'])
+        require(sha(encode([masked if p == gate else old[p] for p in A_PATHS])) == A_DELTA,
+                'wrong control content')
+
     def snapshot(self, intent, pin, *, clean=False):
         parent = intent['parent']
         require(utc(intent['recorded']) <= now())
@@ -206,7 +241,10 @@ class Repo:
             old = {row['path']: row for row in base}
             require(old and old.keys() <= set(paths), 'parent file deleted')
             changes = checked_paths(intent['changes'], successor=True)
-            require(all(p in CONTROLS or SOURCE.fullmatch(p) for p in changes), 'protected path')
+            if changes == ['README.md']:
+                self.readme_transition(parent, old, rows)
+            else:
+                require(all(p in CONTROLS or SOURCE.fullmatch(p) for p in changes), 'protected path')
             require(changes == [r['path'] for r in rows if old.get(r['path']) != r],
                     'changes differ from reviewed files')
             # Until the staged gate runs, a separate installation may still have the old pair.

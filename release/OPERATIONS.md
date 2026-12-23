@@ -178,7 +178,7 @@ signing step with both hooks active. A hook or setting is **not** a signature.
 Before any further action the operator must verify the actual new signature and
 approved signer, sole expected parent (none on first tree), exact signed tree,
 identity, refs and destinations. The native tests use disposable repositories,
-a tree in place of a commit and a fixture-only verifier response; they verify
+unsigned synthetic commits and a fixture-only verifier response; they verify
 neither a live signer nor private remote state.
 
 The Git allowlist and default archive exclusions are defense in depth, not a
@@ -186,6 +186,48 @@ packaging process. Keep prompt kits, transcripts, credentials, auth state,
 policies, holdouts, data, weights, engines and caches outside Git and exports.
 The scanner detects common patterns, not arbitrary secrets. Inspect the exact
 bytes independently. Never package a working directory or the private store.
+
+### Single root documentation transition
+
+`README.md` remains protected except for this sequence. P is the fixed signed
+base in `control.py`. A must be its sole-parent child modifying **only**
+`release/OPERATIONS.md`, `release/control.py` and `release/test_control.py`.
+B would be a separate successor of the independently accepted A, changing
+only `README.md` from `OLD_README` to `NEW_README` (exact UTF-8 bytes, LF
+including final LF, mode 0644). No other path, mode or byte may change in B.
+Neither the exception nor a successful check grants either operation.
+
+1. Before A, independently authenticate P, its tree and signer, both document
+   entries, the reviewed replacement bytes and the exclusive author. Preserve
+   P's verified `common.py` and `control.py` together outside the checkout.
+   With the prospective A intent and fresh proof, run **that copy** for
+   `manifest` and `verify` against the candidate, not its staged replacement.
+   For example, with `G` the authenticated module directory and `R` the
+   absolute repository root, use this form for each operation:
+
+   ```sh
+   python3.13 -IBS -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); root = sys.argv.pop(1); import common, control; common.cli(lambda: control.main(root))' "$G" "$R" manifest
+   ```
+
+   Independently compare the entire manifest and pin it before `verify` and
+   any staging. Reproduce `A_DELTA` as SHA-256 of `common.encode` of the three
+   A entries in `A_PATHS` order, computing just the control module entry with
+   its single embedded digest replaced by 64 ASCII zeroes. Use **unmodified**
+   bytes for every actual manifest, stage, hook, tree and signature check.
+   Both unchanged hooks authenticate and execute staged modules; their success
+   is not evidence that P's original gate admitted A.
+2. Require independent cross-family and separate release-control reviews,
+   complete offline suites, dependency and sensitive-material clearance for
+   each exact tree. Only after separate authorization and human integration
+   of A, verify and checkpoint its actual signed commit, sole parent P, tree,
+   exact control delta, identity and approved signer outside Git. The source
+   digest does not identify a commit or substitute for that checkpoint.
+3. Stop unless B is independently allocated and authorized to the same author.
+   Bind its **new** intent and fresh authenticated proof (at most 120 seconds)
+   to the exact checkpointed A commit and tree, never a lookalike. Recheck
+   both signatures, all normal preconditions, the full manifest and both hooks.
+   An intervening commit, reversal or replay is ineligible; hold rather than
+   reset or renew an old approval. Ordinary successors retain the normal rules.
 
 ## Other evidence checks (no dispatch)
 
