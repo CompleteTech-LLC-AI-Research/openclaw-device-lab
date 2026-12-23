@@ -591,3 +591,141 @@ class FixtureTests(unittest.TestCase):
             host.report()
         self.journal.verify(expected_tip=tip)
         self.assertEqual(host.report(), expected)
+
+    def _assert_lease_refusal(self, split='confirmation', run=1):
+        from measurement import Invalid
+
+        self._reopen()
+        tip = self.journal.verify()
+        records = self.journal.records()
+        raw = self.base / 'fixture' / 'raw'
+        objects = set(raw.iterdir())
+        with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+            Fixture(self.journal, split, run=run)
+        self.assertEqual(self.journal.verify(), tip)
+        self.assertEqual(self.journal.records(), records)
+        self.assertEqual(set(raw.iterdir()), objects)
+
+    def test_pending_lease_spends_neither_confirmation_nor_development(self):
+        active = Fixture(self.journal, run=1)
+        self._assert_lease_refusal()
+        self._assert_lease_refusal('development', run=2)
+        self._assert_lease_refusal(run=9)
+        self.assertEqual(len(self.events('before')), 1)
+        # The original writer still has its exact pin. A normal budget stop
+        # closes that lease, not the denied run, and stays in the denominator.
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(active, 0, 80_000_000_000)
+        history = json.loads(self._complete(2).report())['comparison_history']
+        self.assertEqual(history[LANES[0]]['failed_occupied_ns'], 80_000_000_000)
+        self.assertEqual(json.loads(exercise(self.journal, split='confirmation'))['family'], 'confirmation')
+
+    def test_abandoned_lease_requires_reconciled_abort_before_one_confirmation(self):
+        from unittest.mock import patch
+        from measurement import Interrupted
+
+        Fixture(self.journal)
+        self._assert_lease_refusal()
+        action = self.events('action')[0]['event']
+        entry = self.events('snapshot')[0]['event']['data']['entry']
+        controller = self.events('before')[0]['event']['data']['controller_id']
+
+        def append(kind, producer, **data):
+            return self.journal.append(action | {
+                'event_id': action['measurement_id'] + '.' + kind, 'kind': kind,
+                'producer': producer, 'cause': self.journal.verify(), 'data': data})
+
+        append('after', 'fixture-observer', origin='unknown', outcome='interrupted',
+               reason='abandoned', basis=None, result=None)
+        append('restoration', 'fixture-reset', status='unknown', readback=None, proof=None)
+        self._assert_lease_refusal()
+        recovered = append('recovery', 'fixture-recovery', readback=entry,
+                           clearance=self.journal.put_raw(b'synthetic clearance'),
+                           proof=self.journal.put_raw(b'synthetic entry restored'))
+        self._assert_lease_refusal()  # Recovery alone is not a disposition.
+        # Interrupt a real prepared disposition. Only P15 may finish its exact line.
+        with patch('measurement.journal._append_bytes', side_effect=OSError('interruption')):
+            with self.assertRaisesRegex(OSError, 'interruption'):
+                append('next_decision', controller, choice='hold', reason='abort', inputs=[recovered])
+        self.journal = Journal(self.base, 'fixture')
+        with self.assertRaises(Interrupted):
+            Fixture(self.journal, 'confirmation')
+        tip = self.journal.recover()
+        self._reopen()
+        closed = self.journal.records()
+        self.assertEqual(closed[-1]['digest'], tip)
+        row, = json.loads(self.journal.project())['history']
+        self.assertEqual((row['stage'], row['recovered_abort'], row['next_decision'], row['grade']),
+                         ('closed', True, 'hold', None))
+        report = json.loads(exercise(self.journal, split='confirmation', faults=False))
+        self.assertEqual([report[lane]['verified_positive'] for lane in LANES], [14, 14])
+        self.assertNotIn('comparison_history', report)
+        self.assertEqual(self.journal.records()[:len(closed)], closed)
+        self._reopen()
+        with self.assertRaises(PermissionError):
+            Fixture(self.journal, 'confirmation', run=2)
+        with self.assertRaisesRegex(IntegrityError, 'incompatible fixture history'):
+            self._complete(2).report()  # The interrupted development run did not disappear.
+
+    def _runtime_sources(self):
+        root = Path(__file__).resolve().parents[1]
+        return {p.relative_to(root): p.read_bytes() for package in ('grading', 'measurement')
+                for p in (root / package).glob('*.py') if not p.name.startswith('test_')}
+
+    def test_runtime_source_commitment_in_both_lanes_and_on_export(self):
+        from hashlib import sha256
+        from unittest.mock import patch
+        from measurement import SCHEMA_DIGEST
+        from . import fixture
+
+        host = self._complete(1)
+        expected = host.report()
+        sources = {p.as_posix(): sha256(data).hexdigest() for p, data in self._runtime_sources().items()}
+        rubric = digest({'p15_schema': SCHEMA_DIGEST, 'sources': sources})
+        for before, grade in zip(self.events('before'), self.events('grade'), strict=True):
+            context = before['event']['data']
+            self.assertEqual(context['build_id'], digest({'fixture': rubric}))
+            self.assertEqual(context['inputs']['rubric'], rubric)
+            self.assertEqual(context['controller_sha256'], rubric)
+            self.assertEqual(grade['event']['data']['rubric'], rubric)
+        tip = self.journal.verify()
+        with patch.object(fixture, '_rubric', return_value=digest('changed sources')):
+            with self.assertRaises(IntegrityError):
+                host.report()
+        self.journal.verify(expected_tip=tip)
+        self.assertEqual(host.report(), expected)
+
+    def test_individual_source_changes_reject_mixed_build_history(self):
+        import subprocess
+        import sys
+
+        sources = self._runtime_sources()
+        expected = exercise(self.journal)
+        current = self.events('before')[0]['event']['data']
+        # Cold imports from disposable package copies; the unchanged relocation
+        # must work. Only a comment differs in each subsequent independent case.
+        for i, changed in enumerate([None, *sorted(sources)]):
+            with self.subTest(changed=changed):
+                root = self.base / f'case-{i}'
+                for path, data in sources.items():
+                    dest = root / path
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(data + (b'\n# synthetic variation\n' if path == changed else b''))
+                child = subprocess.run([sys.executable, '-BEs', '-c',
+                    'from grading.demo import exercise; from measurement import Journal; '
+                    'exercise(Journal.create(".", "fixture"))'], cwd=root, capture_output=True, timeout=30)
+                self.assertEqual(child.returncode, 0, child.stderr)
+                journal = Journal(root, 'fixture')
+                original = journal.records()
+                prior = original[0]['event']['data']
+                self.assertEqual(prior['inputs']['prompts'], current['inputs']['prompts'])
+                if changed is None:
+                    self.assertEqual(prior, current)
+                    self.assertEqual(exercise(journal, run=2), expected)
+                else:
+                    self.assertNotEqual(prior['build_id'], current['build_id'])
+                    self.assertNotEqual(prior['inputs']['rubric'], current['inputs']['rubric'])
+                    with self.assertRaisesRegex(IntegrityError, 'incompatible fixture history'):
+                        exercise(journal, run=2)
+                journal.verify()
+                self.assertEqual(journal.records()[:len(original)], original)

@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 import re
 
-from measurement import IntegrityError, Journal, SCHEMA_DIGEST, VERSION, canonical, digest
+import measurement
+from measurement import IntegrityError, Invalid, Journal, SCHEMA_DIGEST, VERSION, canonical, digest
 
 from .metrics import Row, Span, budget_history, comparison, encode_report, summarize, vu_rate
 from .oracles import (DEADLINE_NS, LANES, MAX_ACTION, MAX_ACTIONS, MAX_REPLY,
@@ -15,6 +16,7 @@ from .oracles import (DEADLINE_NS, LANES, MAX_ACTION, MAX_ACTIONS, MAX_REPLY,
 
 _SCHEMA = 'fd4c04e0fca6ba8440d6de6e731fa4ea6894d59a27281b6033078c93075509d0'
 _CONTROLLER = 'synthetic-coordinator'
+_DEVICE_GROUP = 'no-device'
 _TREATMENT = {'profile': 'memory-only', 'parameters': {'workers': 1}}
 
 
@@ -31,9 +33,16 @@ def _bounded(blob, limit):
 
 
 def _rubric():
-    files = ('__init__.py', 'fixture.py', 'metrics.py', 'oracles.py')
-    return digest({'p15_schema': _SCHEMA, 'sources': {
-        name: _hash(Path(__file__).with_name(name).read_bytes()) for name in files}})
+    # Bind the scripted candidate and the actual P15 package, not just its wire schema.
+    # Package-relative names distinguish both initializers without pinning a checkout path.
+    sources = {}
+    for package, origin, files in (
+            ('grading', __file__, ('__init__.py', 'demo.py', 'fixture.py', 'metrics.py', 'oracles.py')),
+            ('measurement', measurement.__file__,
+             ('__init__.py', 'journal.py', 'projection.py', 'replay.py', 'schema.py'))):
+        for name in files:
+            sources[f'{package}/{name}'] = _hash(Path(origin).with_name(name).read_bytes())
+    return digest({'p15_schema': _SCHEMA, 'sources': sources})
 
 
 def _family(mid, context):
@@ -74,9 +83,24 @@ class Fixture:
         # Fixed across builds and run numbers. The first before record spends
         # the whole paired confirmation, even if the process subsequently dies.
         self._key = 'p18.confirmation' if split == 'confirmation' else f'p18.dev.{run}'
-        if any(record['event']['measurement_id'].startswith(self._key + '.')
-               for record in journal.records()):
-            raise PermissionError('family reservation already spent')
+        # Preflight both targets before spending the pair. In P15 a lease on
+        # the same target or group remains pending until next_decision, even
+        # after restoration or recovery. _start rechecks the single writer's pin.
+        targets = {self._key + '.' + lane for lane in LANES}
+        groups, leases = {}, {}
+        for record in journal.records():
+            event = record['event']
+            mid = event['measurement_id']
+            if mid.startswith(self._key + '.'):
+                raise PermissionError('family reservation already spent')
+            if event['kind'] == 'before':
+                groups[mid] = event['data']['device_group']
+            elif event['kind'] == 'lease':
+                leases[mid] = event['data']['target_id']
+            elif event['kind'] == 'next_decision':
+                leases.pop(mid, None)
+        if any(groups[mid] == _DEVICE_GROUP or target in targets for mid, target in leases.items()):
+            raise Invalid('unreconciled lease')
         self._rubric = _rubric()
         self._summaries = []
         self._now = 0
@@ -106,7 +130,7 @@ class Fixture:
             'registry_id': digest('synthetic-mock-only'), 'release_id': None,
             'build_id': digest({'fixture': self._rubric}), 'lane': lane,
             'controller_id': _CONTROLLER, 'controller_sha256': self._rubric,
-            'device_group': 'no-device', 'seeds': {'suite': 1},
+            'device_group': _DEVICE_GROUP, 'seeds': {'suite': 1},
             'inputs': {'prompts': prompts, 'rubric': self._rubric},
             'environment_sha256': digest('offline-simulation'),
             'model': {'route': 'scripted-only', 'revision': digest('no-model')},
@@ -116,6 +140,8 @@ class Fixture:
 
     def _start(self):
         self._journal.verify(expected_tip=self._tip)
+        if self._summaries and _rubric() != self._rubric:
+            raise IntegrityError('fixture sources changed')
         self._lane = LANES[len(self._summaries)]
         self._mid = self._key + '.' + self._lane
         self._lane_start = self._now
@@ -331,6 +357,8 @@ class Fixture:
         """Current pair, plus same-family all-attempt rates after any budget stop."""
         if self._blocked or len(self._summaries) != len(LANES):
             raise RuntimeError('incomplete evidence')
+        if _rubric() != self._rubric:
+            raise IntegrityError('fixture sources changed')
         try:
             history = self._check_pair(json.loads(self._journal.project()), self._journal.records())
         except (KeyError, TypeError, ValueError, IndexError) as exc:
