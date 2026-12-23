@@ -1,6 +1,7 @@
 """P15-backed integration proofs, all disposable and strictly synthetic."""
 
 from dataclasses import replace
+from fractions import Fraction
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -162,8 +163,9 @@ class FixtureTests(unittest.TestCase):
     def test_no_claimed_output_without_call(self):
         host = Fixture(self.journal)
         data = scripted(host.prompt(), 0)
-        with self.assertRaises(ValueError):
-            host.record(**(data | {'span': replace(data['span'], calls=0, visible_ns=None)}))
+        span = replace(data['span'], calls=0, turns=0, visible_ns=None)
+        with self.assertRaisesRegex(ValueError, 'invalid observer evidence'):
+            host.record(**(data | {'span': span}))
 
     def test_aggregate_contains_no_private_capture_or_prompt(self):
         host = Fixture(self.journal)
@@ -266,6 +268,7 @@ class FixtureTests(unittest.TestCase):
         for _ in range(32):
             tick = self._record_duration(host, tick, 5_000_000_000)
         report = json.loads(host.report())
+        self.assertNotIn('comparison_history', report)
         for lane, intent in zip(LANES, self.events('before'), strict=True):
             stats = report[lane]
             self.assertEqual(intent['event']['data']['budget']['occupied_ns'], 80_000_000_000)
@@ -363,3 +366,191 @@ class FixtureTests(unittest.TestCase):
                 with self.assertRaises(IntegrityError):
                     host.report()
         self.journal.verify()
+
+    def _complete(self, run):
+        host = Fixture(self.journal, run=run)
+        tick = 0
+        while (packet := host.prompt()) is not None:
+            data = scripted(packet, tick)
+            host.record(**data)
+            tick = data['span'].end_ns
+        return host
+
+    def _reopen(self):
+        tip = self.journal.verify()
+        self.journal = Journal(self.base, 'fixture')
+        self.journal.verify(expected_tip=tip)
+
+    def test_budget_history_across_runs_reopens_and_repeat_exports(self):
+        first = Fixture(self.journal, run=12)
+        tick = 0
+        for _ in range(15):
+            tick = self._record_duration(first, tick, 5_250_000_000)
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(first, tick, 5_250_000_000)
+        self._assert_budget_stop(first, 84_000_000_000, 16)
+        self._reopen()
+        second = Fixture(self.journal, run=3)
+        tick = 0
+        for _ in range(16):
+            tick = self._record_duration(second, tick, 1_000_000_000)
+        for _ in range(15):
+            tick = self._record_duration(second, tick, 5_000_000_000)
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(second, tick, 5_000_000_001)
+        self._assert_budget_stop(second, 80_000_000_001, 16)
+        for n, run in enumerate((20, 1), 1):
+            self._reopen()
+            host = self._complete(run)
+            tip = self.journal.verify()
+            encoded = host.report()
+            self.assertEqual(host.report(), encoded)
+            self.journal.verify(expected_tip=tip)
+            report = json.loads(encoded)
+            rollup = report.pop('comparison_history')
+            self.assertNotIn(b'p18.dev.', encoded)
+            self.assertEqual([report[lane]['verified_positive'] for lane in LANES], [14, 14])
+            self.assertEqual([report[lane]['occupied_ns'] for lane in LANES], [16_000_000_000, 32_000_000_000])
+            rates = []
+            for lane, completed, cost, failed in zip(LANES, (n + 1, n), (16, 32),
+                    (84_000_000_000, 80_000_000_001), strict=True):
+                occupied = failed + completed * cost * 1_000_000_000
+                rate = Fraction(60_000_000_000 * 14 * completed, occupied)
+                rates.append(rate)
+                self.assertEqual(rollup[lane], {
+                    'attempts': completed + 1, 'budget_failures': 1, 'failed_occupied_ns': failed,
+                    'occupied_ns': occupied, 'verified_positive': 14 * completed,
+                    'vu_per_min_ratio': [rate.numerator, rate.denominator]})
+            self.assertEqual(Fraction(*rollup['fresh_minus_direct_vu_per_min_ratio']), rates[1] - rates[0])
+            rows = json.loads(self.journal.project())['history']
+            self.assertEqual(len(rows), 3 + 2 * n)
+            self.assertEqual(sum(r['occupied_ns'] for r in rows), sum(rollup[k]['occupied_ns'] for k in LANES))
+            self.assertEqual([r['verified_positive'] for r in rows if r['outcome'] == 'failed'], [None, None])
+
+    def test_partial_lane_at_cap_disclosed_without_credit_or_split_leakage(self):
+        host = Fixture(self.journal)
+        tick = self._record_duration(host, 0, 1_000_000_000)  # timely but no grade
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(host, tick, 79_000_000_000)
+        self._reopen()
+        other = json.loads(exercise(self.journal, split='confirmation', faults=False))
+        self.assertNotIn('comparison_history', other)
+        self._reopen()
+        history = json.loads(self._complete(9).report())['comparison_history']
+        self.assertEqual(history[LANES[0]], {
+            'attempts': 2, 'budget_failures': 1, 'failed_occupied_ns': 80_000_000_000,
+            'occupied_ns': 96_000_000_000, 'verified_positive': 14, 'vu_per_min_ratio': [35, 4]})
+        self.assertEqual((history[LANES[1]]['attempts'], history[LANES[1]]['budget_failures']), (1, 0))
+
+    def test_closed_direct_without_fresh_partner_prevents_later_comparison(self):
+        from unittest.mock import patch
+        host = Fixture(self.journal)
+        tick = 0
+        for _ in range(15):
+            tick = self._record_duration(host, tick, 1_000_000_000)
+        with patch.object(host, '_start', side_effect=OSError('synthetic interruption')):
+            with self.assertRaises(OSError):
+                self._record_duration(host, tick, 1_000_000_000)
+        self._reopen()
+        self.assertEqual(len(self.events('grade')), 1)
+        later = self._complete(2)
+        with self.assertRaisesRegex(IntegrityError, 'unpaired direct'):
+            later.report()
+
+    def test_old_failure_projection_and_history_must_be_complete(self):
+        from unittest.mock import patch
+        failed = Fixture(self.journal, run=10)
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(failed, 0, 84_000_000_000)
+        self._reopen()
+        host = self._complete(2)
+        expected = host.report()
+        view = json.loads(self.journal.project())
+        first, *pair = view['history']
+        for k, value in (('outcome', 'completed'), ('verified_positive', 0), ('grade', 'fail'),
+                         ('occupied_ns', 80_000_000_000), ('attempt_ns', 1), ('ordinal', True),
+                         ('missing_raw', True), ('revoked', True), ('next_decision', 'stop')):
+            changed = view | {'history': [first | {k: value}, *pair]}
+            with self.subTest(field=k), patch.object(self.journal, 'project', return_value=canonical(changed)):
+                with self.assertRaises(IntegrityError):
+                    host.report()
+        # Even jointly shortened views cannot make the first attempt disappear.
+        tail = tuple(r for r in self.journal.records() if r['event']['measurement_id'] != 'p18.dev.10.direct_tool')
+        changed = view | {'history': [row | {'ordinal': i} for i, row in enumerate(pair, 1)]}
+        with patch.object(self.journal, 'records', return_value=tail), \
+                patch.object(self.journal, 'project', return_value=canonical(changed)):
+            with self.assertRaises(IntegrityError):
+                host.report()
+        self.assertEqual(host.report(), expected)
+        basis = self.events('after')[0]['event']['data']['basis']
+        (self.base / 'fixture' / 'raw' / basis).unlink()  # disposable prior observation only
+        with self.assertRaises(IntegrityError):
+            host.report()
+
+    def test_incompatible_historical_intent_blocks_export(self):
+        from unittest.mock import patch
+        from . import fixture
+        with patch.object(fixture, '_rubric', return_value=digest('different synthetic rubric')):
+            host = Fixture(self.journal)
+            with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+                self._record_duration(host, 0, 81_000_000_000)
+        self._reopen()
+        later = self._complete(2)
+        with self.assertRaisesRegex(IntegrityError, 'incompatible fixture history'):
+            later.report()
+
+    def _nanosecond_report(self, direct_ns, fresh_ns):
+        host = Fixture(self.journal, run=2)
+        tick = 0
+        for total in (direct_ns, fresh_ns):
+            duration, extra = divmod(total, 16)
+            for i in range(16):
+                tick = self._record_duration(host, tick, duration + (i < extra))
+        tip = self.journal.verify()
+        encoded = host.report()
+        self.assertEqual(host.report(), encoded)
+        self.journal.verify(expected_tip=tip)
+        return json.loads(encoded)
+
+    def _assert_wide_delta(self, section, direct_ns, fresh_ns):
+        for lane, ns in zip(LANES, (direct_ns, fresh_ns), strict=True):
+            self.assertEqual(section[lane]['occupied_ns'], ns)
+            self.assertEqual(section[lane]['verified_positive'], 14)
+        delta = Fraction(60_000_000_000 * 14, fresh_ns) - Fraction(60_000_000_000 * 14, direct_ns)
+        self.assertGreater(abs(delta.numerator), 2**63)
+        self.assertEqual(section['fresh_minus_direct_vu_per_min_ratio'],
+                         [delta.numerator, delta.denominator])
+
+    def test_nanosecond_pair_slower_fresh(self):
+        times = (35_000_000_003, 49_000_000_009)
+        self._assert_wide_delta(self._nanosecond_report(*times), *times)
+
+    def test_nanosecond_pair_faster_fresh(self):
+        times = (49_000_000_009, 35_000_000_003)
+        self._assert_wide_delta(self._nanosecond_report(*times), *times)
+
+    def _history_after_stop(self, failed_lane):
+        first = Fixture(self.journal)
+        tick = 0
+        if failed_lane == LANES[1]:
+            # Complete direct at the cap, with zero credit, before fresh fails.
+            for _ in range(16):
+                tick = self._record_duration(first, tick, 5_000_000_000)
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(first, tick, 89_000_000_002)
+        self._assert_budget_stop(first, 89_000_000_002, 1)
+        self._reopen()
+        # A tie isolates the history difference from the current one.
+        report = self._nanosecond_report(40_000_000_007, 40_000_000_007)
+        self.assertEqual(report['fresh_minus_direct_vu_per_min_ratio'], [0, 1])
+        history = report['comparison_history']
+        self.assertEqual(history[failed_lane]['failed_occupied_ns'], 89_000_000_002)
+        return history
+
+    def test_nanosecond_history_slower_fresh(self):
+        history = self._history_after_stop(LANES[1])
+        self._assert_wide_delta(history, 120_000_000_007, 129_000_000_009)
+
+    def test_nanosecond_history_faster_fresh(self):
+        history = self._history_after_stop(LANES[0])
+        self._assert_wide_delta(history, 129_000_000_009, 40_000_000_007)

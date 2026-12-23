@@ -4,10 +4,11 @@ from dataclasses import asdict
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 
 from measurement import IntegrityError, Journal, SCHEMA_DIGEST, VERSION, canonical, digest
 
-from .metrics import Row, Span, comparison, summarize
+from .metrics import Row, Span, budget_history, comparison, encode_report, summarize, vu_rate
 from .oracles import (DEADLINE_NS, LANES, MAX_ACTION, MAX_ACTIONS, MAX_REPLY,
                       cases, check)
 
@@ -33,6 +34,22 @@ def _rubric():
     files = ('__init__.py', 'fixture.py', 'metrics.py', 'oracles.py')
     return digest({'p15_schema': _SCHEMA, 'sources': {
         name: _hash(Path(__file__).with_name(name).read_bytes()) for name in files}})
+
+
+def _family(mid, context):
+    # An ambiguous P18 intent must not silently fall out of the denominator.
+    if context['plan_id'] != 'P18' and not mid.startswith('p18.'):
+        return None
+    key, _, lane = mid.rpartition('.')
+    if (context['plan_id'] != 'P18' or lane not in LANES or context['lane'] != lane
+            or any(context[k] != mid for k in ('request_id', 'session_id', 'transaction_id'))):
+        raise IntegrityError('ambiguous fixture intent')
+    if key == 'p18.confirmation':
+        return 'confirmation'
+    match = re.fullmatch(r'p18\.dev\.([1-9][0-9]{0,9})', key)
+    if not match or int(match[1]) >= 2**31:
+        raise IntegrityError('unknown fixture family')
+    return 'development'
 
 
 class Fixture:
@@ -81,6 +98,22 @@ class Fixture:
     def _proof(self, label, **data):
         return self._journal.put_raw(canonical({'synthetic': label, 'lane': self._mid, **data}))
 
+    def _context(self, mid, lane):
+        prompts = digest([_hash(case.prompt(lane)) for case in self._cases])
+        return {
+            'request_id': mid, 'session_id': mid, 'transaction_id': mid,
+            'plan_id': 'P18', 'plan_digest': digest('synthetic-protocol-v1'),
+            'registry_id': digest('synthetic-mock-only'), 'release_id': None,
+            'build_id': digest({'fixture': self._rubric}), 'lane': lane,
+            'controller_id': _CONTROLLER, 'controller_sha256': self._rubric,
+            'device_group': 'no-device', 'seeds': {'suite': 1},
+            'inputs': {'prompts': prompts, 'rubric': self._rubric},
+            'environment_sha256': digest('offline-simulation'),
+            'model': {'route': 'scripted-only', 'revision': digest('no-model')},
+            'requested': _TREATMENT,
+            'budget': {'occupied_ns': self._budget_ns, 'peak_bytes': 2**32},
+        }
+
     def _start(self):
         self._journal.verify(expected_tip=self._tip)
         self._lane = LANES[len(self._summaries)]
@@ -89,20 +122,9 @@ class Fixture:
         self._budget_ns = len(self._cases) * DEADLINE_NS
         self._rows = []
         self._captures = []
-        prompts = digest([_hash(case.prompt(self._lane)) for case in self._cases])
-        self._intent = self._emit('before', _CONTROLLER, {
-            'request_id': self._mid, 'session_id': self._mid, 'transaction_id': self._mid,
-            'plan_id': 'P18', 'plan_digest': digest('synthetic-protocol-v1'),
-            'registry_id': digest('synthetic-mock-only'), 'release_id': None,
-            'build_id': digest({'fixture': self._rubric}), 'lane': self._lane,
-            'controller_id': _CONTROLLER, 'controller_sha256': self._rubric,
-            'device_group': 'no-device', 'seeds': {'suite': 1},
-            'inputs': {'prompts': prompts, 'rubric': self._rubric},
-            'environment_sha256': digest('offline-simulation'),
-            'model': {'route': 'scripted-only', 'revision': digest('no-model')},
-            'requested': _TREATMENT,
-            'budget': {'occupied_ns': self._budget_ns, 'peak_bytes': 2**32},
-        })
+        context = self._context(self._mid, self._lane)
+        prompts = context['inputs']['prompts']
+        self._intent = self._emit('before', _CONTROLLER, context)
         self._emit('decision', _CONTROLLER, {'choice': 'measure_once', 'reason': 'fixture',
                                              'inputs': [prompts, self._rubric]})
         # Synthetic P15 lifecycle only. No consumer interprets a receipt as a grant.
@@ -195,47 +217,126 @@ class Fixture:
         self._captures.clear()
         self._rows.clear()
 
-    def _check_pair(self, projection, records):
-        # P15 projects in first-intent order, without private IDs. Bind this
-        # pair to those ordinals even if the journal holds earlier runs.
-        intents = [r for r in records if r['event']['kind'] == 'before']
-        rows = projection['history']
-        offset = len(intents) - len(LANES)
-        if (projection['realm'] != 'fixture' or projection['confirmed_frontier'] != []
-                or type(rows) is not list or len(rows) != len(intents) or offset < 0):
-            raise IntegrityError('unexpected fixture projection')
-        for i, (lane, result) in enumerate(zip(LANES, self._summaries, strict=True), offset):
-            mid = self._key + '.' + lane
-            before = intents[i]['event']
-            expected = {
-                'ordinal': i + 1, 'stage': 'closed', 'origin': 'dry_run', 'outcome': 'completed',
-                'next_decision': 'hold', 'restoration': 'match', 'missing_raw': False,
-                'eligible': False, 'revoked': False, 'corrections': 0, 'grade': result['verdict'],
-                'attempt_ns': result['occupied_ns'], 'occupied_ns': result['occupied_ns'],
-                'verified_positive': result['verified_positive'],
-                'negative_failures': result['negative_failures'], 'vu_per_min_ratio': result['vu_per_min_ratio'],
-            }
-            if (before['measurement_id'] != mid or before['data']['lane'] != lane
-                    or canonical({k: rows[i][k] for k in expected}) != canonical(expected)):
-                raise IntegrityError('fixture projection mismatch')
-            # Also bind fields P15 does not export (e.g. false actions and TTFT)
-            # to the verified raw aggregate, without opening private files here.
-            events = {r['event']['kind']: r for r in records if r['event']['measurement_id'] == mid}
-            after = events['after']
-            proof = digest({'synthetic': 'aggregate', 'lane': mid, 'intent': intents[i]['digest'],
-                            'observations': after['event']['data']['basis'], 'after': after['digest'],
+    def _check_attempt(self, events, row, ordinal, start, summary):
+        """Reconcile one durable lane with its ordinal, not a run-number offset."""
+        intent = events['before']
+        before = intent['event']
+        mid, lane = before['measurement_id'], before['data']['lane']
+        after = events['after']
+        data = after['event']['data']
+        failed = data['outcome'] == 'failed'
+        stages = ('before', 'decision', 'authority', 'lease', 'snapshot', 'action',
+                  'after', 'restoration') + (() if failed else ('grade',)) + ('next_decision',)
+        if tuple(events) != stages or canonical(before['data']) != canonical(self._context(mid, lane)):
+            raise IntegrityError('incompatible fixture history')
+
+        result = data['result']
+        occupied = result['resources']['occupied_ns']
+        reason = 'lane_budget' if failed else None
+        last = events['restoration' if failed else 'grade']['digest']
+        if (data['outcome'] not in ('failed', 'completed') or data['origin'] != 'dry_run'
+                or data['reason'] != reason or result['readback'] != data['basis']
+                or canonical(result['observed']) != canonical(_TREATMENT)
+                or before['monotonic_ns'] != start or after['event']['monotonic_ns'] != start + occupied
+                or before['clock_id'] != mid.rpartition('.')[0] + '.simulated'
+                or events['next_decision']['event']['data'] != {
+                    'choice': 'hold', 'reason': reason or 'synthetic', 'inputs': [last]}):
+            raise IntegrityError('unreconciled fixture attempt')
+
+        if failed:
+            # Equality is possible when the cap was spent before the last slot.
+            if occupied < self._budget_ns or summary is not None:
+                raise IntegrityError('invalid budget failure')
+            verdict = count = negatives = rate = None
+        else:
+            grade = events['grade']['event']['data']
+            count, negatives = grade['verified_positive'], grade['negative_failures']
+            positives = sum(case.positive for case in self._cases)
+            if (occupied > self._budget_ns or grade['rubric'] != self._rubric
+                    or type(count) is not int or not 0 <= count <= positives
+                    or type(negatives) is not int or not 0 <= negatives <= len(self._cases) - positives):
+                raise IntegrityError('incomplete fixture grade')
+            verdict = 'pass' if count == positives and not negatives else 'fail'
+            rate = vu_rate(count, occupied)
+            if grade['verdict'] != verdict:
+                raise IntegrityError('inconsistent fixture verdict')
+
+        expected = {
+            'ordinal': ordinal, 'stage': 'closed', 'origin': 'dry_run', 'outcome': data['outcome'],
+            'decision': 'measure_once', 'authority': 'granted', 'action_recorded': True,
+            'next_decision': 'hold', 'restoration': 'match', 'missing_raw': False,
+            'eligible': False, 'revoked': False, 'corrections': 0, 'grade': verdict,
+            'reported_confirmation': None, 'recovered_abort': False,
+            'attempt_ns': occupied, 'occupied_ns': occupied, 'verified_positive': count,
+            'negative_failures': negatives, 'vu_per_min_ratio': rate,
+        }
+        if canonical({k: row[k] for k in expected}) != canonical(expected):
+            raise IntegrityError('fixture projection mismatch')
+        if summary is not None:
+            # The current full metrics (including fields absent from P15's
+            # projection) must still match their private aggregate proof.
+            proof = digest({'synthetic': 'aggregate', 'lane': mid, 'intent': intent['digest'],
+                            'observations': data['basis'], 'after': after['digest'],
                             'restoration': events['restoration']['digest'], 'rubric': self._rubric,
-                            'result': result})
-            if proof != events['grade']['event']['data']['proof']:
+                            'result': summary})
+            fields = ('occupied_ns', 'verified_positive', 'negative_failures', 'vu_per_min_ratio')
+            if (proof != grade['proof'] or summary['verdict'] != verdict or
+                    canonical([summary[k] for k in fields]) != canonical([expected[k] for k in fields])):
                 raise IntegrityError('fixture aggregate mismatch')
+        return occupied, count
+
+    def _check_pair(self, projection, records):
+        # P15 projects in first-intent order. Rebuild from the pinned journal
+        # on every call; run numbers need not be consecutive or increasing.
+        attempts = {}
+        tip = None
+        for seq, record in enumerate(records, 1):
+            if record['seq'] != seq or (tip is not None and record['previous'] != tip):
+                raise IntegrityError('incomplete fixture history')
+            tip = record['digest']
+            event = record['event']
+            attempts.setdefault(event['measurement_id'], {})[event['kind']] = record
+        rows = projection['history']
+        current = [self._key + '.' + lane for lane in LANES]
+        if (tip != self._tip or projection['realm'] != 'fixture' or projection['confirmed_frontier'] != []
+                or type(rows) is not list or len(rows) != len(attempts)
+                or list(attempts)[-len(LANES):] != current):
+            raise IntegrityError('unexpected fixture projection')
+
+        history = []
+        pending = None
+        for i, ((mid, events), row) in enumerate(zip(attempts.items(), rows, strict=True), 1):
+            if _family(mid, events['before']['event']['data']) != self._split:
+                continue
+            key, _, lane = mid.rpartition('.')
+            # A failed direct lane ends that run. A completed direct lane must
+            # have exactly one fresh partner, even if that partner failed.
+            if pending is None:
+                if lane != LANES[0]:
+                    raise IntegrityError('unpaired fresh attempt')
+                start = 0
+            else:
+                if (key, lane) != (pending[0], LANES[1]):
+                    raise IntegrityError('unpaired direct attempt')
+                start = pending[1]
+            summary = self._summaries[LANES.index(lane)] if key == self._key else None
+            occupied, count = self._check_attempt(events, row, i, start, summary)
+            history.append((lane, occupied, count))
+            pending = (key, occupied) if lane == LANES[0] and count is not None else None
+        if pending is not None:
+            raise IntegrityError('incomplete fixture pair')
+        return budget_history(history)
 
     def report(self):
-        """Host-only allowlist projection. Never return a partial cohort."""
+        """Current pair, plus same-family all-attempt rates after any budget stop."""
         if self._blocked or len(self._summaries) != len(LANES):
             raise RuntimeError('incomplete evidence')
         try:
-            self._check_pair(json.loads(self._journal.project()), self._journal.records())
+            history = self._check_pair(json.loads(self._journal.project()), self._journal.records())
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             raise IntegrityError('invalid fixture projection') from exc
         self._journal.verify(expected_tip=self._tip)
-        return canonical(comparison(self._split, *self._summaries)) + b'\n'
+        report = comparison(self._split, *self._summaries)
+        if history is not None:
+            report['comparison_history'] = history
+        return encode_report(report) + b'\n'

@@ -2,10 +2,14 @@
 
 from dataclasses import dataclass, field
 from fractions import Fraction
+import json
+
+from measurement import canonical
 
 from .oracles import Check, DEADLINE_NS, LANES, VARIANTS
 
 
+_DELTA = 'fresh_minus_direct_vu_per_min_ratio'
 PHASES = ('queue_ns', 'loading_ns', 'deliberation_ns', 'retrieval_ns', 'retries_ns',
           'verification_ns', 'ssh_ns', 'grading_ns', 'recovery_ns')
 
@@ -35,10 +39,10 @@ class Span:
                    (self.start_ns, self.end_ns, self.calls, *phases)):
             raise ValueError('expected unsigned counters')
         if self.turns is None:
-            # Legacy spans with billed retries represented one initial turn.
-            # Without retry time every call is an ordinary turn.
-            turns = min(1, self.calls) if self.retries_ns else self.calls
-            object.__setattr__(self, 'turns', turns)
+            # Neither a zero nor a positive retry bucket identifies the turns.
+            if self.calls > 1:
+                raise ValueError('multiple calls require explicit turns')
+            object.__setattr__(self, 'turns', self.calls)
         if (sum(phases) != self.occupied_ns or not self.grading_ns or not self.verification_ns
                 or self.calls > 128 or type(self.turns) is not int
                 or not int(bool(self.calls)) <= self.turns <= self.calls
@@ -83,6 +87,10 @@ def _ratio(num, den):
     return [value.numerator, value.denominator]
 
 
+def vu_rate(verified, occupied_ns):
+    return _ratio(60_000_000_000 * verified, occupied_ns)
+
+
 def _latency(values):
     values = sorted(values)
     n = len(values)
@@ -117,7 +125,7 @@ def summarize(rows):
         'expired': sum(r.span.expired for r in rows),
         'expired_before_call': sum(r.span.queue_ns >= DEADLINE_NS and not r.span.calls for r in rows),
         'occupied_ns': occupied, 'phases': phases,
-        'vu_per_min_ratio': _ratio(60_000_000_000 * success, occupied),
+        'vu_per_min_ratio': vu_rate(success, occupied),
         'correct_refusals': safe, 'refusal_accuracy': _ratio(safe, len(negative)),
         'unnecessary_refusals': refused, 'unnecessary_refusal_rate': _ratio(refused, len(positive)),
         'false_actions': sum(r.check.false_actions for r in rows),
@@ -136,9 +144,35 @@ def summarize(rows):
     }
 
 
-def comparison(split, direct, fresh):
+def _paired_rates(direct, fresh):
     a, b = (Fraction(*m['vu_per_min_ratio']) for m in (direct, fresh))
     delta = b - a
+    return {LANES[0]: direct, LANES[1]: fresh,
+            _DELTA: [delta.numerator, delta.denominator]}
+
+
+def budget_history(attempts):
+    """All same-family attempts, only when a budget stop needs disclosure.
+
+    The host verifies every lane first. Only a closed, ungraded budget failure
+    has a null count. It adds all its occupied time and no positive work.
+    """
+    if not any(count is None for _, _, count in attempts):
+        return None
+
+    def totals(lane):
+        rows = [(ns, n) for name, ns, n in attempts if name == lane]
+        failed = [ns for ns, n in rows if n is None]
+        occupied = sum(ns for ns, _ in rows)
+        verified = sum(n for _, n in rows if n is not None)
+        return {'attempts': len(rows), 'budget_failures': len(failed),
+                'failed_occupied_ns': sum(failed), 'occupied_ns': occupied,
+                'verified_positive': verified, 'vu_per_min_ratio': vu_rate(verified, occupied)}
+
+    return _paired_rates(*(totals(lane) for lane in LANES))
+
+
+def comparison(split, direct, fresh):
     return {
         'schema': 'lab/useful-work/1.0.0', 'family': split,
         'evidence': 'simulated', 'transport': 'scripted_local',
@@ -147,6 +181,29 @@ def comparison(split, direct, fresh):
         'live_measurements': {LANES[0]: None, LANES[1]: None},
         'modalities': {'text': 'synthetic', 'raster': 'synthetic', 'audio': 'synthetic',
                        'video': 'unsupported', 'native_support': None},
-        LANES[0]: direct, LANES[1]: fresh,
-        'fresh_minus_direct_vu_per_min_ratio': [delta.numerator, delta.denominator],
+        **_paired_rates(direct, fresh),
     }
+
+
+def encode_report(report):
+    """Canonical aggregate JSON, with wider bounds only for derived differences."""
+    def ordinary_fields(pair):
+        if type(pair) is not dict:
+            raise ValueError('invalid comparison')
+        fields = pair.copy()
+        delta = fields.pop(_DELTA, None)
+        # Under 2**31 runs of <2**64 ns per lane: totals fit in 95 bits.
+        # Scaled successes fit in 71 bits, so even the product of the two
+        # denominators fits in 190 bits. The numerator can have either sign.
+        if (type(delta) is not list or len(delta) != 2
+                or not all(type(n) is int and n.bit_length() <= 190 for n in delta)
+                or delta[1] <= 0):
+            raise ValueError('invalid rate difference')
+        return fields
+
+    fields = ordinary_fields(report)
+    if 'comparison_history' in fields:
+        fields['comparison_history'] = ordinary_fields(fields['comparison_history'])
+    canonical(fields)  # Keep all other wire type, depth and range checks.
+    return json.dumps(report, sort_keys=True, separators=(',', ':'),
+                      ensure_ascii=True, allow_nan=False).encode('ascii')

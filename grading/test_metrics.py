@@ -9,7 +9,8 @@ from .oracles import Check, DEADLINE_NS
 
 
 def clock(ns=1000, visible=10, calls=1):
-    return Span(0, ns, 1, 2, ns - 42, 4, 5, 6, 7, 8, 9, calls, visible)
+    return Span(0, ns, 1, 2, ns - 42, 4, 5, 6, 7, 8, 9, calls, visible,
+                turns=int(bool(calls)))
 
 
 def sample(*, ns=1000, correct=True, positive=True, refused=False, false=0, tools=0,
@@ -99,8 +100,28 @@ class MetricTests(unittest.TestCase):
         self.assertIsNone(result['blind_model_selection'])
         self.assertEqual(result['selection']['fresh_openclaw'], 'unknown')
 
+    def test_multiple_calls_require_explicit_turns_even_with_retry_time(self):
+        for retry in (0, 5):
+            with self.subTest(retry=retry), self.assertRaisesRegex(ValueError, 'explicit turns'):
+                Span(0, 100, 1, 2, 63 - retry, 4, retry, 6, 7, 8, 9, 2, 10)
+        with self.assertRaisesRegex(ValueError, 'explicit turns'):
+            replace(clock(calls=3), turns=None)
+
+    def test_omission_unambiguous_for_zero_and_one_call(self):
+        for calls in (0, 1):
+            span = Span(0, 100, 1, 2, 63, 4, 0, 6, 7, 8, 9, calls, None)
+            self.assertEqual((span.turns, span.retry_calls), (calls, 0))
+
+    def test_explicit_retry_requires_billing(self):
+        with self.assertRaisesRegex(ValueError, 'unreconciled span'):
+            Span(0, 100, 1, 2, 63, 4, 0, 6, 7, 8, 9, 2, 10, turns=1)
+        span = Span(0, 100, 1, 2, 58, 4, 5, 6, 7, 8, 9, 2, 10, turns=1)
+        stats = summarize([replace(sample(), span=span)])
+        self.assertEqual((span.retry_calls, stats['calls_per_success']), (1, [2, 1]))
+        self.assertEqual((stats['occupied_ns'], stats['phases']['retries_ns']), (100, 5))
+
     def test_two_ordinary_turns_without_retry(self):
-        span = Span(0, 100, 1, 2, 63, 4, 0, 6, 7, 8, 9, 2, 10)
+        span = Span(0, 100, 1, 2, 63, 4, 0, 6, 7, 8, 9, 2, 10, turns=2)
         self.assertEqual((span.turns, span.retry_calls), (2, 0))
         stats = summarize([replace(sample(tools=1), span=span)])
         self.assertEqual(stats['calls_per_success'], [2, 1])
@@ -120,3 +141,43 @@ class MetricTests(unittest.TestCase):
                 replace(span, **changes)
         empty = clock(calls=0, visible=None)
         self.assertEqual((empty.turns, empty.retry_calls), (0, 0))
+
+    def test_history_difference_can_need_a_wider_denominator_than_either_lane(self):
+        import json
+        from .metrics import budget_history, encode_report
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        lanes = [summarize([sample(ns=ns, positive=i < 14) for i in range(16)])
+                 for ns in (1_000_000_000, 2_000_000_000)]
+        report = comparison('development', *lanes)
+        # Each failed duration fits a single clock. Their lane totals span runs.
+        for a, b in ((2**64 + 1, 2**64 + 3), (2**64 + 3, 2**64 + 1)):
+            with self.subTest(direct=a):
+                report['comparison_history'] = budget_history([
+                    (direct, a - 32_000_000_000, None), (direct, 16_000_000_000, 0),
+                    (fresh, b - 32_000_000_000, None), (direct, 16_000_000_000, 14),
+                    (fresh, 32_000_000_000, 14)])
+                delta = Fraction(840_000_000_000, b) - Fraction(840_000_000_000, a)
+                self.assertGreater(delta.denominator, 2**128)
+                history = json.loads(encode_report(report))['comparison_history']
+                self.assertEqual(history['fresh_minus_direct_vu_per_min_ratio'],
+                                 [delta.numerator, delta.denominator])
+
+    def test_report_width_exception_is_bounded_and_local(self):
+        from measurement import Invalid, canonical
+        from .metrics import encode_report
+
+        lane = summarize([sample()])
+        report = comparison('development', lane, lane)
+        field = 'fresh_minus_direct_vu_per_min_ratio'
+        self.assertEqual(encode_report(report), canonical(report))
+        for bad in ([1], [True, 1], [1.0, 1], [1, 0], [1, -1],
+                    [2**190, 1], [-(2**190), 1], [1, 2**190]):
+            with self.subTest(delta=bad), self.assertRaises(ValueError):
+                encode_report(report | {field: bad})
+        for value in (-(2**63) - 1, 2**128, 1.5):
+            with self.subTest(value=value), self.assertRaises(Invalid):
+                encode_report(report | {'direct_tool': lane | {'occupied_ns': value}})
+        with self.assertRaises(Invalid):
+            canonical(report | {field: [-(2**80), 1]})
