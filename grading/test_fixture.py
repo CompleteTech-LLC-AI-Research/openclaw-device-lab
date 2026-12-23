@@ -554,3 +554,40 @@ class FixtureTests(unittest.TestCase):
     def test_nanosecond_history_faster_fresh(self):
         history = self._history_after_stop(LANES[0])
         self._assert_wide_delta(history, 129_000_000_009, 40_000_000_007)
+
+    def test_versioned_pair_without_history_in_each_family(self):
+        for split in ('development', 'confirmation'):
+            raw = exercise(self.journal, split=split)
+            report = json.loads(raw)
+            self.assertEqual((report['schema'], report['family']), ('lab/useful-work/2.0.0', split))
+            self.assertNotIn('comparison_history', report)
+            self.assertEqual(raw, canonical(report) + b'\n')
+
+    def test_one_version_covers_wide_pair_and_reopened_history(self):
+        from measurement import Invalid
+
+        first = Fixture(self.journal)
+        with self.assertRaisesRegex(RuntimeError, 'lane budget'):
+            self._record_duration(first, 0, 89_000_000_002)
+        self._reopen()
+        report = self._nanosecond_report(35_000_000_003, 49_000_000_009)
+        self.assertEqual(report['schema'], 'lab/useful-work/2.0.0')
+        history = report['comparison_history']
+        self.assertEqual(set(history), {*LANES, 'fresh_minus_direct_vu_per_min_ratio'})
+        self._assert_wide_delta(report, 35_000_000_003, 49_000_000_009)
+        self._assert_wide_delta(history, 124_000_000_005, 49_000_000_009)
+        with self.assertRaises(Invalid):
+            canonical(report)  # P15 is not the aggregate report codec.
+
+    def test_controller_rejects_stale_report_format_without_rewriting_proofs(self):
+        from unittest.mock import patch
+        from . import fixture
+
+        host = self._complete(1)
+        tip = self.journal.verify()
+        expected = host.report()
+        stale = json.loads(expected) | {'schema': 'lab/useful-work/1.0.0'}
+        with patch.object(fixture, 'comparison', return_value=stale), self.assertRaises(ValueError):
+            host.report()
+        self.journal.verify(expected_tip=tip)
+        self.assertEqual(host.report(), expected)

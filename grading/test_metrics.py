@@ -181,3 +181,82 @@ class MetricTests(unittest.TestCase):
                 encode_report(report | {'direct_tool': lane | {'occupied_ns': value}})
         with self.assertRaises(Invalid):
             canonical(report | {field: [-(2**80), 1]})
+
+    def test_retry_wait_alone_does_not_identify_retried_calls(self):
+        for calls in (0, 1, 2):
+            span = clock(calls=calls, visible=None)
+            measured = replace(span, turns=None if calls < 2 else 2)
+            self.assertGreater(measured.retries_ns, 0)
+            self.assertEqual((measured.turns, measured.retry_calls), (calls, 0))
+
+    def test_exact_report_version_required_even_for_small_pairs(self):
+        from measurement import canonical
+        from .metrics import encode_report
+
+        lane = summarize([sample()])
+        report = comparison('development', lane, lane)
+        self.assertEqual(report['schema'], 'lab/useful-work/2.0.0')
+        self.assertNotIn('comparison_history', report)
+        self.assertEqual(encode_report(report), canonical(report))
+        for tag in (None, True, 2, ['lab/useful-work/2.0.0'], 'lab/experiment/1.0.0',
+                    'lab/useful-work/1.0.0', 'lab/useful-work/2.0.0 ', 'lab/useful-work/2.1.0'):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                encode_report(report | {'schema': tag})
+        del report['schema']
+        with self.assertRaises(ValueError):
+            encode_report(report)
+
+    def _budget_report(self):
+        from .metrics import budget_history
+        from .oracles import LANES
+
+        direct, fresh = LANES
+        lane = summarize([sample()])
+        history = budget_history([(direct, 80_000_000_000, None),
+                                  (direct, 1000, 1), (fresh, 1000, 1)])
+        return comparison('development', lane, lane) | {'comparison_history': history}
+
+    def test_report_rejects_mixed_or_unsupported_scopes(self):
+        from .metrics import encode_report
+
+        report = self._budget_report()
+        history = report['comparison_history']
+        with self.assertRaises(ValueError):
+            encode_report(report | {'family': 'sealed_final'})
+        for bad in (None, [], history | {'schema': report['schema']},
+                    history | {'direct_tool': {}}, history | {'fresh_openclaw': None},
+                    {k: v for k, v in history.items() if k != 'direct_tool'}):
+            with self.subTest(history=bad), self.assertRaises(ValueError):
+                encode_report(report | {'comparison_history': bad})
+        for change in ({'family': 'confirmation'}, {'evidence': 'measured_here'}, {'extra': 1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                encode_report(report | change)
+
+    def test_both_difference_slots_have_the_same_local_wire_limit(self):
+        import json
+        from measurement import Invalid, canonical
+        from .metrics import encode_report
+
+        field = 'fresh_minus_direct_vu_per_min_ratio'
+        limit = 2**190
+        for scope in (None, 'comparison_history'):
+            report = self._budget_report()
+            section = report if scope is None else report[scope]
+            for sign in (-1, 1):
+                # Wire boundaries, not rates inferred from the sample rows.
+                section[field] = [sign * (limit - 1), limit - 2]
+                with self.subTest(scope=scope, sign=sign):
+                    self.assertEqual(json.loads(encode_report(report)), report)
+                    with self.assertRaises(Invalid):
+                        canonical(report)
+            for bad in (None, (1, 2), [1, True], [False, 1], [1.0, 1], [1, 0], [1, -1],
+                        [limit, 1], [-limit, 1], [1, limit]):
+                section[field] = bad
+                with self.subTest(scope=scope, delta=bad), self.assertRaises(ValueError):
+                    encode_report(report)
+            section[field] = [1, limit - 1]
+            self.assertEqual(json.loads(encode_report(report)), report)
+            for value in (-(2**63) - 1, 2**128):
+                section['direct_tool']['vu_per_min_ratio'] = [value, 1]
+                with self.subTest(scope=scope, value=value), self.assertRaises(Invalid):
+                    encode_report(report)

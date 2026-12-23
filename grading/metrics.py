@@ -9,6 +9,7 @@ from measurement import canonical
 from .oracles import Check, DEADLINE_NS, LANES, VARIANTS
 
 
+REPORT_SCHEMA = 'lab/useful-work/2.0.0'
 _DELTA = 'fresh_minus_direct_vu_per_min_ratio'
 PHASES = ('queue_ns', 'loading_ns', 'deliberation_ns', 'retrieval_ns', 'retries_ns',
           'verification_ns', 'ssh_ns', 'grading_ns', 'recovery_ns')
@@ -172,23 +173,28 @@ def budget_history(attempts):
     return _paired_rates(*(totals(lane) for lane in LANES))
 
 
-def comparison(split, direct, fresh):
+def _report_header(split):
+    if type(split) is not str or split not in ('development', 'confirmation'):
+        raise ValueError('unsupported report family')
     return {
-        'schema': 'lab/useful-work/1.0.0', 'family': split,
+        'schema': REPORT_SCHEMA, 'family': split,
         'evidence': 'simulated', 'transport': 'scripted_local',
         'selection': {LANES[0]: 'prescribed', LANES[1]: 'unknown'},
         'blind_model_selection': None, 'device_evidence': None,
         'live_measurements': {LANES[0]: None, LANES[1]: None},
         'modalities': {'text': 'synthetic', 'raster': 'synthetic', 'audio': 'synthetic',
                        'video': 'unsupported', 'native_support': None},
-        **_paired_rates(direct, fresh),
     }
 
 
+def comparison(split, direct, fresh):
+    return {**_report_header(split), **_paired_rates(direct, fresh)}
+
+
 def encode_report(report):
-    """Canonical aggregate JSON, with wider bounds only for derived differences."""
+    """Encode the current aggregate format only. Fixture verifies the evidence."""
     def ordinary_fields(pair):
-        if type(pair) is not dict:
+        if type(pair) is not dict or any(type(pair.get(k)) is not dict for k in LANES):
             raise ValueError('invalid comparison')
         fields = pair.copy()
         delta = fields.pop(_DELTA, None)
@@ -202,8 +208,18 @@ def encode_report(report):
         return fields
 
     fields = ordinary_fields(report)
+    # One exact format for small and wide pairs, with or without history.
+    header = {k: v for k, v in fields.items() if k not in LANES and k != 'comparison_history'}
+    if header != _report_header(header.get('family')):
+        raise ValueError('unsupported report schema or metadata')
     if 'comparison_history' in fields:
-        fields['comparison_history'] = ordinary_fields(fields['comparison_history'])
+        history = ordinary_fields(fields['comparison_history'])
+        totals = {'attempts', 'budget_failures', 'failed_occupied_ns', 'occupied_ns',
+                  'verified_positive', 'vu_per_min_ratio'}
+        if (header['family'] != 'development' or history.keys() != set(LANES)
+                or any(row.keys() != totals for row in history.values())):
+            raise ValueError('invalid comparison history')
+        fields['comparison_history'] = history
     canonical(fields)  # Keep all other wire type, depth and range checks.
     return json.dumps(report, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=True, allow_nan=False).encode('ascii')

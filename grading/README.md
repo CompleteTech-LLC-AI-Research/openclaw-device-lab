@@ -10,9 +10,9 @@ final holdouts are present.
 ## Reproduce from the isolated project
 
 ```sh
-cd /project && PYTHONPATH=/handoff /opt/python/bin/python3.13 -B -m unittest -v grading.test_oracles grading.test_metrics grading.test_fixture
-cd /project && PYTHONPATH=/handoff /opt/python/bin/python3.13 -B -m unittest discover -s grading -t . -v
-cd /project && PYTHONPATH=/handoff /opt/python/bin/python3.13 -B -m grading.demo
+cd /project && /opt/python/bin/python3.13 -BEs -m unittest -v grading.test_oracles grading.test_metrics grading.test_fixture
+cd /project && /opt/python/bin/python3.13 -BEs -m unittest discover -s grading -t . -v
+cd /project && /opt/python/bin/python3.13 -BEs -m grading.demo
 ```
 
 Run serially. Each test or demo that needs a journal owns a `TemporaryDirectory`
@@ -22,7 +22,7 @@ record hashes are intentionally not reproducible; the aggregate bytes are.
 
 ## Trust boundary and protocol
 
-`Fixture(journal, split='development', run=1)` and `Span` are **trusted host**
+`Fixture(journal, split='development', *, run=1)` and `Span` are **trusted host**
 interfaces. The host alone holds P15, the grader, the clock, task order, negatives,
 readbacks and action observations. `prompt()` issues one immutable JSON packet
 (up to 32,768 bytes); `None` denotes completion. Forward only that packet. There
@@ -55,7 +55,7 @@ Closed JSON replies are either a single answer or an explicit true refusal.
 Limits are 4,096 reply bytes and 512 bytes per mock request. Extra or duplicate
 keys, invalid UTF-8, booleans for numbers, floats, nonfinite numbers, oversized
 and malformed responses fail; their costs remain. `report()` is available only
-after the full pair and P15 verification. It returns an allowlisted canonical
+after the full pair and P15 verification. It returns a versioned JSON
 aggregate, never a transcript, answer key, private identifier, digest or
 per-item verdict. Do not forward any private host diagnostics to a candidate.
 
@@ -119,16 +119,19 @@ one, not an additional attempt on top of an already counted fault. The rate
 uses affected cases over all cases. Variant and family accuracy include both
 signs. A lane passes only if every slot is correct.
 
-`Span.calls` includes all candidate calls, successful or not. Supply keyword
-`turns` for logical turns: `retry_calls = calls - turns`. Two ordinary turns
-(tool selection then answer) use `calls=2, turns=2, retries_ns=0`; one turn
-retried once uses `calls=2, turns=1` and positive retry time. A retry call
-needs time; retry waiting need not produce another call. Zero calls means zero
-turns. If omitted, turns default to all calls without retry time, or the legacy
-single initial turn for nonempty spans with retry time. Specify turns for mixed
-traces and update them when replacing a span's call count. The private clock
-stores both counts. Public calls per success still charges every call; mock
-requests per success are separate. Both divide by successful positives.
+`Span.calls` counts every candidate call, successful or not (integer 0–128).
+The observer must supply **measured** logical `turns` by keyword for **two or
+more calls**, even when `retries_ns` is zero. Omission or `None` infers `turns =
+calls` only for zero or one call. Zero calls means zero turns, no visible tick,
+reply or actions. Otherwise `1 <= turns <= calls`; booleans are not counts.
+When replacing a span, update both counts: replacement retains the old turns.
+
+`retry_calls = calls - turns`. Two ordinary turns (selection then answer) use
+`calls=2, turns=2`; one turn retried once uses `calls=2, turns=1`. A retry call
+requires positive retry time. Waiting can cost time without another call, so
+the retry bucket cannot determine the turn count. Private captures store both
+counts. Calls per success charges all calls; mock requests per success counts
+attempted requests separately. Both divide by verified positive successes.
 
 P15 alone appends and verifies records. Synthetic lifecycle producers are
 separate; all bindings and the fixed UTC label are fixtures. Intents bind the
@@ -140,6 +143,67 @@ verdict, counts, occupied time and exact rate, and recomputes the full aggregate
 proof digest against each grade. A mismatch or changed journal tip prevents
 export. Both lanes end in `hold`, `dry_run`, null release and no frontier
 eligibility. No live authentication or storage durability is established.
+
+## Aggregate report · `lab/useful-work/2.0.0`
+
+The top-level `schema` is **always** this exact string, even for a small pair
+without history. `family` is `development` or `confirmation`. This is the
+synthetic aggregate only, not a prompt, reply, journal event, proof or grant.
+`comparison()` builds the current pair. `encode_report()` checks the envelope
+and wire limits; it is not a grader or an importer of untrusted reports. It
+returns compact JSON bytes (sorted keys, ASCII escapes, no trailing newline).
+`Fixture.report()` and the demo append exactly one LF.
+
+### Which attempts count?
+
+* Top-level `direct_tool`, `fresh_openclaw` and
+  `fresh_minus_direct_vu_per_min_ratio` describe **only the current completed
+  pair**. Failure of a task or an expired slot alone does not add history.
+* `comparison_history` is **absent**, not null, unless at least one verified
+  same-family lane in this journal stopped on `lane_budget`. The stopped run
+  itself cannot report. A later completed development pair then includes
+  **all** same-family attempts through that pair, even across reopen and
+  nonconsecutive run numbers. No other family is pooled. One-use confirmation
+  cannot issue another pair after a stop.
+* This optional object has the same two lane names and fresh-minus-direct
+  difference, with no separate schema. Each lane contains `attempts`,
+  `budget_failures`, `failed_occupied_ns`, `occupied_ns`, `verified_positive`
+  and `vu_per_min_ratio`. A budget failure adds its full duration (already
+  included in `occupied_ns`) and **zero** work, even for timely partial results.
+  A direct stop has no fresh attempt; a fresh stop retains the completed direct
+  lane. Attempt counts can therefore differ.
+* Use total verified positives over total occupied time in each scope, not a
+  mean of rates. For an all-attempt comparison use history when present; never
+  add the current pair again or silently discard failed time. Absence of history
+  does not imply that this is the first run. Every export checks the pinned
+  journal, same-family lifecycle and projection, and the current pair's proofs.
+
+### Exact numbers and reader migration
+
+Ratios are reduced `[numerator, denominator]` arrays of JSON integers, not
+strings or floating point. Only `fresh_minus_direct_vu_per_min_ratio` at the
+root and directly inside `comparison_history` can use wider components:
+`abs(numerator) < 2**190` (either sign) and `1 <= denominator < 2**190`.
+A tie is `[0,1]`. With `1 <= run < 2**31` and unsigned 64-bit clock ticks,
+each lane total fits in 95 bits and its scaled success count in 71 bits. Two
+rate denominators can require up to 190 bits when multiplied.
+
+All other values, including lane rates and history totals, still pass P15
+`canonical` (integer range `-2**63 <= n < 2**128`, depth at most 24). Field
+limits still apply. No booleans as numbers, floats or nonfinite numbers.
+P15 `lab/experiment/1.0.0`, its event bounds, proofs and storage are unchanged.
+Do **not** apply P15 `canonical` or `digest` to an entire report: even a valid
+negative difference can fall below the P15 minimum.
+
+`lab/useful-work/1.0.0` was ambiguous: some producers already emitted history
+or wide differences. Treat v2 as a **breaking** change. Keep archived v1 bytes
+with their pinned producer and reader. A v1-only reader must reject v2. Before
+opting in, require the exact v2 tag, reject missing, unknown or mixed formats,
+parse integers losslessly, check both scopes and their bounds, and preserve
+history. Do not round, clamp, relabel old bytes or fall back to v1. There is no
+automatic conversion. `metrics.py` is part of the source-derived rubric; mixing
+same-family evidence across rubric changes blocks export. Keep old journals
+intact; do not reset failed attempts or reuse a confirmation reservation.
 
 ## Expected fault demonstration (simulated)
 
