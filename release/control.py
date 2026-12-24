@@ -64,7 +64,7 @@ def checked_paths(paths, *, successor=False):
     for name in paths:
         require(name in ('.gitignore', '.gitattributes', 'README.md', *HOOKS) or
                 re.fullmatch(r'release/[A-Za-z][A-Za-z0-9_]*\.(?:md|py)', name) or
-                (successor and SOURCE.fullmatch(name)), 'unsafe literal path')
+                (successor and (name == 'LICENSE' or SOURCE.fullmatch(name))), 'unsafe literal path')
         require(not FORBIDDEN.search(name), 'excluded path')
         for part in (Path(name), *Path(name).parents):
             require(spelling.setdefault(str(part).casefold(), part) == part, 'case collision')

@@ -7,6 +7,13 @@ local inference experiments. It includes a generated CPU workload and supports
 operator-provisioned models through pinned manifests. The skill runs in
 unprivileged Linux workers and keeps recommendations local.
 
+## Install the skill
+
+Download the source ZIP or tar archive from GitHub and extract it. You can
+also use a local Git checkout. Start in the directory containing this README.
+The [MIT license](LICENSE) covers the source in this repository. Model weights
+and third-party runtimes are separate and have their own terms.
+
 Copy the whole [device-lab skill directory](openclaw/skills/device-lab/) into
 a trusted OpenClaw skills location. Read [SKILL.md](openclaw/skills/device-lab/SKILL.md)
 for operation, authorization and recovery guidance. The
@@ -22,16 +29,18 @@ the additional enrollment and authorization for machine-wide trials.
 
 ## Plan and measure a CPU baseline
 
-On unprivileged Linux with Python 3.11 or later, set `TUNE` to the absolute
-path of `scripts/tune.py` in the trusted installed skill. The following shell
-session uses the generated classifier, a private disposable directory and no
-model files. It plans, measures a baseline and verifies the evidence. It does
-not run a tuning campaign.
+You can try the CLI directly from the extracted source on Linux with Python
+3.11 or later. Run as an unprivileged user. The example uses the generated
+classifier and a private disposable directory. It plans one trial, measures a
+baseline and verifies the evidence. It downloads nothing and stops before tuning.
+For an installed skill, set `TUNE` to its absolute `scripts/tune.py` path instead.
 
 ```sh
 (
   set -eu
   umask 077
+  TUNE="$(pwd -P)/openclaw/skills/device-lab/scripts/tune.py"
+  test -f "$TUNE"
   scratch=$(mktemp -d /tmp/device-lab.XXXXXXXX)
   cleanup_baseline() {
     if [ -f "$scratch/baseline.jsonl" ]; then
@@ -69,13 +78,13 @@ The following components are separate from the installed skill workflow.
 ## Try the grading demo
 
 Run all commands **from the repository root** of a private, writable copy,
-one at a time. On Lighthouse, use `ct-ci run --` as shown. You need Python
+one at a time. The synthetic demo and offline suites use Python
 3.13.18 (standard library including SQLite) and a local POSIX filesystem with
 directory `flock`, atomic rename and `fsync` for files and directories. No
 project package installation is needed.
 
 ```sh
-ct-ci run -- python3.13 -BEs -m grading.demo
+python3.13 -BEs -m grading.demo
 ```
 
 The demo prints one JSON report comparing two scripted runs of the same tasks.
@@ -85,12 +94,12 @@ simulated and have no benchmark value.
 
 ## Reproduce the tests
 
-From the repository root, run the skill's tests on Lighthouse with the local
-CI wrapper. The tests use synthetic workloads and mocked integrations. On other
-Linux machines, run the Python commands directly without the Lighthouse wrapper.
+From the repository root, run the skill tests with Python. The tests use
+synthetic workloads and mocked integrations. If your development environment
+requires a local CI wrapper, prefix each test or demo command with it.
 
 ```sh
-ct-ci run -- python3.13 -B -m unittest discover -s openclaw/skills/tests -p 'test_*.py' -v
+python3.13 -B -m unittest discover -s openclaw/skills/tests -p 'test_*.py' -v
 ```
 
 For the original release, measurement and grading suites, use the setup below.
@@ -101,9 +110,9 @@ outside the project and any Git worktree. It must allow hook execution.
 Check that `measurement/tests/.scratch/` does not already exist.
 
 ```sh
-ct-ci run -- python3.13 -BEs -m unittest discover -s release -p 'test_*.py' -v
-ct-ci run -- python3.13 -B -m unittest discover -s measurement/tests -t . -v
-ct-ci run -- python3.13 -BEs -m unittest discover -s grading -t . -v
+python3.13 -BEs -m unittest discover -s release -p 'test_*.py' -v
+python3.13 -B -m unittest discover -s measurement/tests -t . -v
+python3.13 -BEs -m unittest discover -s grading -t . -v
 ```
 
 Release tests use disposable Git repositories and SQLite databases under

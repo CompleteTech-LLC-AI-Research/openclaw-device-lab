@@ -7,12 +7,11 @@ installation, external data, candidate Python, real grant or device is involved.
 All tasks are original public-safe examples. No real confirmation material or
 final holdouts are present.
 
-## Reproduce from the isolated project
+## Reproduce from the repository root
 
 ```sh
-cd /project && /opt/python/bin/python3.13 -BEs -m unittest -v grading.test_oracles grading.test_metrics grading.test_fixture
-cd /project && /opt/python/bin/python3.13 -BEs -m unittest discover -s grading -t . -v
-cd /project && /opt/python/bin/python3.13 -BEs -m grading.demo
+python3.13 -BEs -m unittest discover -s grading -t . -v
+python3.13 -BEs -m grading.demo
 ```
 
 Run serially. Each test or demo that needs a journal owns a `TemporaryDirectory`

@@ -83,6 +83,15 @@ class Staging(unittest.TestCase):
 
 
 class Content(unittest.TestCase):
+    def test_license_is_protected_successor_metadata(self):
+        self.assertEqual(checked_paths(['LICENSE'], successor=True), ['LICENSE'])
+        self.assertNotIn('LICENSE', control.CONTROLS)
+        with self.assertRaises(Hold):
+            checked_paths(['LICENSE'])
+        for name in ('license', 'LICENSE.txt', 'LICENSE/other', 'LICENSES', 'LICENSE.key'):
+            with self.assertRaises(Hold):
+                checked_paths([name], successor=True)
+
     def test_denied_paths_and_binary(self):
         for name in ('../README.md', ':(glob)*', '.env', 'release/private.py', 'release/prompts.py',
                      'release/data.py', 'release/auth.py', 'release/weights.py', 'release/policies.py',
@@ -472,11 +481,18 @@ class OfflineGate(unittest.TestCase):
             with self.assertRaises(Hold):
                 checked_paths(paths, successor=True)
 
+    def test_successor_cannot_introduce_license(self):
+        self.prepare()
+        self.write({'LICENSE': b'example terms\n'})
+        self.describe([*self.intent['changes'], 'LICENSE'])
+        self.gate('manifest', b'protected path')
+
     def test_archives_include_only_reviewed_source_files(self):
         # Test the committed attribute rules in a disposable Git index. The
         # source tree itself may have been unpacked from a GitHub download.
         rules = (SOURCE_ROOT / '.gitignore').read_text().splitlines()
         expected = {s[2:] for s in rules if s.startswith('!/') and not s.endswith('/')}
+        self.assertIn('LICENSE', expected)
         self.assertIn('openclaw/skills/device-lab/SKILL.md', expected)
         self.assertIn('openclaw/skills/device-lab/scripts/tune.py', expected)
         files = {name: (SOURCE_ROOT / name).read_bytes() for name in expected}

@@ -103,6 +103,13 @@ Record all outcomes, including refusals, unsuccessful attempts and skips.
 
 ## Separately reviewed successor (local, unpushed main only)
 
+This gate describes the original private integration workflow. A successor
+can inventory a root `LICENSE` that was already present in its signed parent.
+The initial tree still excludes it. Neither this gate nor an archive check
+permits adding, replacing or removing a license. The historical controls
+retain their original sensitive-path exclusions. They cannot certify a
+published checkout or grant permission to publish.
+
 Never rerun bootstrap, import history again or initialize another repository.
 The ledger, event encoding, replay, external head and single-writer discipline
 are unchanged. For **every** acceptance the operator independently checks the

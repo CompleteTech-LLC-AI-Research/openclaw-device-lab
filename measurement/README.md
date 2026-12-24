@@ -171,10 +171,10 @@ points tie. A frontier is a projection, never permission to act.
 
 ## Reproduce offline
 
-From the project root, run serially:
+Run the suite serially from the repository root.
 
 ```sh
-/opt/python/bin/python3.13 -B -m unittest discover -s measurement/tests -t . -v
+python3.13 -B -m unittest discover -s measurement/tests -t . -v
 ```
 
 Tests create only synthetic data in `measurement/tests/.scratch/` and remove it on
