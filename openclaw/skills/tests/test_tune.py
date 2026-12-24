@@ -47,6 +47,10 @@ class InstalledTuning(unittest.TestCase):
         replay = json.loads(self.invoke('verify', '--tip', outcome['sha256'], data=raw))
         self.assertEqual(replay['trials'][0]['change'], {'engine': 'sparse'})
         self.assertIn(replay['trials'][0]['decision'], ['reject', 'promote'])
+        first = replay['trials'][0]['pairs'][0]
+        self.assertEqual(first['saved_basis_points'],
+                         (first['control_ns'] - first['candidate_ns']) * 10000 // first['control_ns'])
+        self.assertGreater(first['candidate_peak_bytes'], 0)
         self.assertTrue(replay['matches_install'])
         self.assertFalse(replay['deployed'])
         for sample in outcome['data']['trials'][0]['samples']:

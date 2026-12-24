@@ -9,12 +9,13 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core import Invalid, canonical, digest, require, vu_rate
-import model
+import profiles
 import search
 import system_tuning as system
 
 SCHEMA = 'device-lab/tuning/1'
-FILES = ('core', 'search', 'model', 'kernels', 'system_tuning', 'worker', 'tune')
+FILES = ('core', 'search', 'model', 'kernels', 'system_tuning', 'worker', 'tune',
+         'profiles', 'engines', 'gguf_adapter')
 GOOD_STOPS = ('trial_limit', 'plateau', 'space_exhausted')
 MAX_LOG = 32 * 1024 * 1024
 
@@ -51,8 +52,23 @@ def summary(report):
     rows = []
     for trial in report['trials']:
         changes = {k: v for k, v in trial['candidate'].items() if trial['before'][k] != v}
+        pairs = {}
+        for sample in trial['samples']:
+            if sample['status'] == 'ok':
+                key = (sample['split'], sample['seed'])
+                pairs.setdefault(key, {})[sample['lane']] = sample['result']
+        measured = []
+        for (split, seed), pair in pairs.items():
+            a, b = pair.get('incumbent'), pair.get('candidate')
+            if not a or not b or (a['case_digest'], a['total']) != (b['case_digest'], b['total']):
+                continue
+            measured.append(dict(split=split, seed=seed, cases=a['total'],
+                                 control_ns=a['elapsed_ns'], candidate_ns=b['elapsed_ns'],
+                                 control_peak_bytes=a['peak_bytes'], candidate_peak_bytes=b['peak_bytes'],
+                                 saved_basis_points=(a['elapsed_ns'] - b['elapsed_ns']) * 10_000
+                                 // a['elapsed_ns']))
         rows.append(dict(trial=trial['number'], change=changes, decision=trial['decision'],
-                         reason=trial['reason']))
+                         reason=trial['reason'], pairs=measured))
     base = report['baseline']
     rate = None
     if any(e.get('decision') == 'baseline' for e in report['events']):
@@ -109,7 +125,8 @@ def replay(stream, expected_tip):
 
 def campaign(args):
     require(sys.platform == 'linux' and os.geteuid() != 0, 'unprivileged_linux_required')
-    base, space = model.plan(cuda=args.cuda)
+    profile = profiles.read(sys.stdin.buffer, args.manifest_sha256)
+    base, space = profiles.plan(profile, cuda=args.cuda)
     defaults, controls = system.control_space()
     base.update(defaults)
     space.update(controls)
@@ -121,9 +138,19 @@ def campaign(args):
                 seconds=args.seconds, plateau=args.plateau, min_gain_pct=args.gain_pct,
                 max_peak_bytes=args.peak_mib * 1024 * 1024)
     search.validate_plan(**plan)
+    missing = []
+    if profile is not None:
+        missing = [n for n in range(1, plan['max_trials'] + 1)
+                   if f'confirm-{n}' not in profile['cases']]
+        if missing and args.action == 'run':
+            print('Missing confirmation groups for planned trials. Use plan to inspect.',
+                  file=sys.stderr)
+            return 2
     build = build_digest()
     state = digest(system.parent_state())
-    header = dict(schema=SCHEMA, build=build, workload='generated-classifier/1',
+    header = dict(schema=SCHEMA, build=build, workload=profiles.name(profile),
+                  manifest_sha256=args.manifest_sha256, binding=digest(profile),
+                  missing_confirmations=missing, runtimes=profiles.versions(profile),
                   controls=state, python=list(sys.version_info[:3]), cuda_requested=args.cuda,
                   utc=datetime.now(timezone.utc).isoformat(), plan=plan)
     if args.action == 'plan':
@@ -134,14 +161,16 @@ def campaign(args):
 
     def unchanged():
         try:
-            return build_digest() == build and digest(system.parent_state()) == state
+            return (build_digest() == build and digest(system.parent_state()) == state
+                    and profiles.versions(profile) == header['runtimes'])
         except (Invalid, OSError):
             return False
 
     def runner(config, split, seed, timeout_s):
         require(unchanged(), 'drift')
         payload = dict(controls=state, build=build, config=config, split=split,
-                       seed=seed, cuda=args.cuda)
+                       seed=seed, cuda=args.cuda, profile=profile, binding=header['binding'],
+                       runtimes=header['runtimes'])
         result = system.run_worker(payload, min(300, timeout_s))
         if not unchanged():
             return {'error': 'control_drift', 'restored': False}
@@ -173,6 +202,8 @@ def main():
         else:
             p.set_defaults(trials=0, plateau=1, gain_pct=5, axes=None, cuda=False)
         p.add_argument('--seconds', type=int, default=60)
+        p.add_argument('--manifest-sha256', metavar='PIN',
+                       help='read private ONNX or GGUF manifest from stdin with a trusted SHA-256 pin')
         p.add_argument('--peak-mib', type=int, default=512, help='per-worker peak RSS rejection limit')
     args = parser.parse_args()
     try:

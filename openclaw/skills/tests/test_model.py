@@ -1,4 +1,5 @@
 import importlib.util
+import copy
 from pathlib import Path
 import unittest
 import sys
@@ -71,6 +72,61 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(result['details']['kernel_elapsed_ns'], sum(range(1, 9)))
         self.assertEqual(result['details']['kernel_free_bytes_before'], 9992)
         self.assertEqual(result['details']['kernel_workspace_bytes'], 32)
+
+    def test_operator_model(self):
+        weights = [[0] * model.FEATURES for _ in range(4)]
+        for i, row in enumerate(weights):
+            row[i] = 7
+            row[50 + i] = -7
+        manifest = {'schema': 'device-lab/linear/1', 'weights': weights,
+                    'cases': {'baseline': [{'tokens': [0], 'label': 0},
+                                           {'tokens': [1, 1], 'label': 1}],
+                              'dev': [{'tokens': [2] * 63 + [3], 'label': 2}],
+                              'confirm-1': [{'tokens': [3], 'label': 3}]}}
+        base, space = model.private_plan(manifest)
+        self.assertEqual(base['context'], 64)
+        self.assertEqual(space['context'], [64])
+        self.assertEqual(space['memory'], ['stream'])
+        self.assertNotIn('cuda-64', space['engine'])
+        self.assertIn('cuda-64', model.private_plan(manifest, cuda=True)[1]['engine'])
+        reference = model.private_measure(manifest, base, 'baseline', 17)
+        self.assertEqual(reference['correct'], 2)
+        for engine in ('dense', 'sparse'):
+            for precision in ('i16', 'int8', 'int4'):
+                result = model.private_measure(manifest, {**base, 'engine': engine,
+                                                          'precision': precision}, 'baseline', 29)
+                self.assertEqual(result['correct'], 2)
+                self.assertEqual(result['case_digest'], reference['case_digest'])
+        self.assertEqual(model.private_measure(manifest, base, 'dev', 17)['correct'], 1)
+        self.assertEqual(model.private_measure(manifest, base, 'confirm-1', 101)['correct'], 1)
+        for changes in ({'context': 32}, {'memory': 'cached'}):
+            with self.assertRaises(ValueError):
+                model.private_measure(manifest, {**base, **changes}, 'baseline', 17)
+        with self.assertRaises(ValueError):
+            model.private_measure(manifest, base, 'confirm-2', 101)
+
+    def test_operator_manifest_rejections(self):
+        weights = [[0] * model.FEATURES for _ in range(4)]
+        for i in range(4):
+            weights[i][i] = 1
+        valid = {'schema': 'device-lab/linear/1', 'weights': weights,
+                 'cases': {'baseline': [{'tokens': [0], 'label': 0}],
+                           'dev': [{'tokens': [1], 'label': 1}]}}
+        invalid = []
+        bad = copy.deepcopy(valid); bad['extra'] = True; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['weights'][0][0] = 8; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['weights'][0][0] = True; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['weights'][1] = bad['weights'][0]; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['cases']['dev'][0]['tokens'] = [0]; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['cases']['baseline'][0]['tokens'] = [0, 1]; bad['cases']['dev'][0]['tokens'] = [1, 0]; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['cases']['dev'][0]['tokens'] = [1] * 65; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['cases']['dev'][0]['tokens'] = [True]; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['cases']['dev'][0]['label'] = True; invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['cases'][' dev'] = bad['cases'].pop('dev'); invalid.append(bad)
+        bad = copy.deepcopy(valid); bad['cases']['confirm-01'] = [{'tokens': [2], 'label': 2}]; invalid.append(bad)
+        for manifest in invalid:
+            with self.subTest(manifest=invalid.index(manifest)), self.assertRaises(ValueError):
+                model.private_plan(manifest)
 
     def test_invalid_values(self):
         base, _ = model.plan()
