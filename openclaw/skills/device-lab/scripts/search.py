@@ -8,6 +8,8 @@ import json
 import re
 import time
 
+COHORT_POLICY = 'run/1'
+
 
 def _wire(value):
     def check(v):
@@ -41,7 +43,9 @@ def _config(v):
 
 
 def validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_peak_bytes,
-                  strategy='classic'):
+                  strategy='classic', cohort_policy=COHORT_POLICY):
+    if cohort_policy != COHORT_POLICY:
+        raise ValueError('invalid_cohort_policy')
     _config(base)
     if type(space) is not dict or not space or set(space) != set(base):
         raise ValueError('invalid_space')
@@ -103,9 +107,19 @@ def _result(result, config, peak):
 
 def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
            min_gain_pct=5, max_peak_bytes=8 * 1024 * 1024,
-           clock=time.monotonic_ns, on_event=None, strategy='classic'):
+           clock=time.monotonic_ns, on_event=None, strategy='classic',
+           cohort_policy=COHORT_POLICY):
+    return _search(base, space, runner, max_trials=max_trials, seconds=seconds,
+                   plateau=plateau, min_gain_pct=min_gain_pct, max_peak_bytes=max_peak_bytes,
+                   clock=clock, on_event=on_event, strategy=strategy,
+                   cohort_policy=cohort_policy, legacy_coverage=False)
+
+
+def _search(base, space, runner, *, max_trials, seconds, plateau, min_gain_pct,
+            max_peak_bytes, clock, legacy_coverage, on_event=None, strategy='classic',
+            cohort_policy=COHORT_POLICY):
     validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_peak_bytes,
-                  strategy)
+                  strategy, cohort_policy)
     if not callable(runner) or not callable(clock) or (on_event is not None and not callable(on_event)):
         raise ValueError('invalid_callback')
     base, space = copy.deepcopy(base), copy.deepcopy(space)
@@ -113,6 +127,9 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
                 plateau=plateau, min_gain_pct=min_gain_pct, max_peak_bytes=max_peak_bytes)
     if strategy != 'classic':
         plan['strategy'] = strategy
+    run_scoped = strategy == 'coverage' and not legacy_coverage
+    if run_scoped:
+        plan['cohort_policy'] = cohort_policy
     trace, events, trials = [], [], []
     def now():
         n = clock()
@@ -204,7 +221,7 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
         trials.append(trial)
         reason = None
         gains = []
-        if strategy == 'classic':
+        if not run_scoped:
             dev_digests.clear()  # Historical replay checked development within each trial.
         failed_lane = None
         current_confirm = set()
@@ -226,7 +243,8 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
                 if status != 'ok':
                     # A failed arm can still expose cases. Preserve the original
                     # failure, including quarantine, while retiring its digest.
-                    if (strategy == 'coverage' and type(result) is dict and
+                    if (strategy == 'coverage' and (run_scoped or split != 'dev')
+                            and type(result) is dict and
                             type(result.get('case_digest')) is str and
                             re.fullmatch(r'[0-9a-f]{64}', result['case_digest'])):
                         seen = dev_digests if split == 'dev' else consumed_confirms
@@ -238,7 +256,7 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
                 if split == 'dev':
                     # Record both arms even when the pair later fails to match.
                     dev_digests.add(digest)
-                    if strategy == 'coverage' and digest in consumed_confirms:
+                    if run_scoped and digest in consumed_confirms:
                         reason = 'confirmation_not_fresh'
                         break
                 else:
@@ -297,8 +315,8 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
     return report
 
 
-def verify_report(report):
-    """Replay recorded runner results and clock readings, without executing a runner."""
+def verify_report(report, *, allow_legacy=False):
+    """Replay recorded results. Legacy coverage can only be used for archival checks."""
     try:
         _wire(report)
         if type(report) is not dict or type(report['plan']) is not dict:
@@ -313,8 +331,11 @@ def verify_report(report):
             if (call['config'], call['split'], call['seed']) != (config, split, seed):
                 raise ValueError('replay_request_mismatch')
             return copy.deepcopy(call['result'])
-        rebuilt = search(plan.pop('base'), plan.pop('space'), replay_runner,
-                         clock=replay_clock, **plan)
+        legacy = plan.get('strategy') == 'coverage' and 'cohort_policy' not in plan
+        if legacy and not allow_legacy:
+            return False
+        rebuilt = _search(plan.pop('base'), plan.pop('space'), replay_runner,
+                          clock=replay_clock, legacy_coverage=legacy, **plan)
         return _wire(rebuilt) == _wire(report)
     except (Exception, RecursionError):
         return False

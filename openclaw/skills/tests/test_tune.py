@@ -95,6 +95,21 @@ class InstalledTuning(unittest.TestCase):
             with self.subTest(mutation=mutate):
                 evidence, tip = rechained(mutate)
                 self.invoke('verify', '--tip', tip, data=evidence, code=2)
+        # Even if the build digest matches, a plan without a cohort policy
+        # may only be replayed for history. Unknown policies fail closed.
+        def without_policy(lines):
+            for line in (lines[0], lines[-1]):
+                self.assertEqual(line['data']['plan'].pop('cohort_policy'), 'run/1')
+        evidence, tip = rechained(without_policy)
+        archived = json.loads(self.invoke('verify', '--tip', tip, data=evidence, code=3))
+        self.assertEqual(archived['status'], 'installation_hold')
+        self.assertIsNone(archived['recommendation'])
+        self.assertIsNone(archived['selected_backend'])
+        def unknown_policy(lines):
+            for line in (lines[0], lines[-1]):
+                line['data']['plan']['cohort_policy'] = 'unknown'
+        evidence, tip = rechained(unknown_policy)
+        self.invoke('verify', '--tip', tip, data=evidence, code=2)
         self.invoke('verify', data=raw)
 
     def test_refusal_and_resource_hold(self):

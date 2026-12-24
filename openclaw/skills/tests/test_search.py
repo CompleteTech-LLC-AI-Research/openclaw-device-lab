@@ -258,6 +258,35 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(r['incumbent'], {'x': 1})
         self.assertTrue(verify_report(r))
 
+    def test_pre_policy_coverage_win_is_archival_only(self):
+        def measured(c, s, seed, timeout):
+            result = runner(c, s, seed, timeout)
+            result['elapsed_ns'] = 80 if c['x'] != 1 else 100
+            if s == 'dev' and c['x'] == 2:
+                result['correct'] = 3
+            return result
+
+        # Reconstruct the synthetic report captured on a55be1f without
+        # keeping a second implementation or a large literal event stream.
+        old = search({'x': 1}, {'x': [1, 2, 3]}, measured, strategy='coverage',
+                     max_trials=2, clock=Ticks())
+        self.assertEqual(old['plan'].pop('cohort_policy'), 'run/1')
+        reused = hashlib.sha256(b'confirm-2').hexdigest()
+        old['trials'][0]['samples'][-1]['result']['case_digest'] = reused
+        for event in old['events']:
+            if event['kind'] == 'after' and event['trial'] == 1 and event['lane'] == 'candidate':
+                event['result']['case_digest'] = reused
+        encoded = json.dumps(old, sort_keys=True, separators=(',', ':')).encode()
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(),
+                         'c2cb75d8ecbe0fac249e0fdb92d5ac0513ac68b870b8c6f2b52d07a00d5e2b9e')
+        self.assertEqual(old['incumbent'], {'x': 3})
+        self.assertFalse(verify_report(old))
+        self.assertTrue(verify_report(old, allow_legacy=True))
+        old['plan']['cohort_policy'] = 'run/1'
+        self.assertFalse(verify_report(old, allow_legacy=True))
+        with self.assertRaises(ValueError):
+            self.run_search(strategy='coverage', cohort_policy='unknown')
+
     def test_coverage_repeated_dev_and_fresh_confirmation_are_valid(self):
         r = self.run_search(strategy='coverage')
         self.assertEqual(r['trials'][0]['reason'], 'confirmed_gain')

@@ -209,7 +209,7 @@ def replay(stream, expected_tip):
     require('events' not in report, 'duplicate_event_source')
     report['events'] = events
     require(canonical(report['plan']) == canonical(header['plan']) and
-            search.verify_report(report), 'replay_failed')
+            search.verify_report(report, allow_legacy=True), 'replay_failed')
     if header['schema'] != PRIOR[0]:
         admission.validate_route(header, probes, events)
         require(hardware.identity(header['hardware']) == header['capability_sha256'],
@@ -227,7 +227,9 @@ def replay(stream, expected_tip):
         require(not receipts and not host_trials.AXES.intersection(header['plan']['space']),
                 'unexpected_host')
     try:
-        matches = header['schema'] == SCHEMA and build_digest() == header['build']
+        matches = (header['schema'] == SCHEMA
+                   and header['plan'].get('cohort_policy') == search.COHORT_POLICY
+                   and build_digest() == header['build'])
     except (Invalid, OSError):
         matches = False
     result = summary(report)
@@ -263,7 +265,7 @@ def campaign(args):
             space['engine'] = [base['engine'], pinned['engine']]
         space = {k: choices if k in axes or (k == 'engine' and mode in ('cuda', 'rocm'))
                  else [base[k]] for k, choices in space.items()}
-    plan = dict(base=base, space=space, strategy='coverage',
+    plan = dict(base=base, space=space, strategy='coverage', cohort_policy=search.COHORT_POLICY,
                 max_trials=0 if args.action == 'baseline' else args.trials,
                 seconds=args.seconds, plateau=args.plateau, min_gain_pct=args.gain_pct,
                 max_peak_bytes=args.peak_mib * 1024 * 1024)
