@@ -9,6 +9,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 SKILL = Path(__file__).resolve().parents[1] / 'device-lab'
+sys.path.insert(0, str(SKILL / 'scripts'))
+import tune
 
 
 def wire(data):
@@ -107,6 +109,19 @@ class InstalledProfiles(unittest.TestCase):
         replay = json.loads(self.invoke('verify', log, sign=False, code=3))
         self.assertEqual(replay['workload'], 'device-lab/onnx-classifier/1')
         self.assertIsNone(replay['recommendation'])
+
+        # A strict GPU pin removes CPU choices from the routed plan. The
+        # original choices and their packages must still match the profile.
+        model = json.loads(raw)
+        model['space']['engine'].append('onnxruntime-cuda')
+        header = json.loads(self.invoke('plan', wire(model), '--backend', 'cuda', '--trials', '0'))
+        self.assertEqual(header['plan']['space']['engine'], ['onnxruntime-cuda'])
+        tune.validate_workload(header)
+        for engine in ('dense', 'openvino'):
+            route = dict(header['route'], initial_engine=engine,
+                         engine_options=[engine, 'onnxruntime-cuda'])
+            with self.subTest(engine=engine), self.assertRaises(ValueError):
+                tune.validate_workload(dict(header, route=route))
 
 
 if __name__ == '__main__':

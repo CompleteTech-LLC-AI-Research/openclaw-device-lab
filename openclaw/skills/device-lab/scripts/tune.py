@@ -107,6 +107,17 @@ def validate_workload(header):
     controls = {'affinity', 'scheduler', 'nice_delta', 'address_mib'}
     require(set(base) - host_trials.AXES == keys[workload] | controls,
             'workload_plan_mismatch')
+    # A strict backend pin can discard the CPU baseline and other options.
+    # Check the original list as well as the engines left after admission.
+    initial = header['route']['initial_engine']
+    options = header['route']['engine_options']
+    if 'engine' in base:
+        require(type(options) is list and initial in options and
+                all(type(e) is str for e in options) and set(space['engine']) <= set(options),
+                'workload_plan_mismatch')
+    else:
+        require(initial is None and options is None, 'workload_plan_mismatch')
+
     pin, binding, runtimes = (header[k] for k in ('manifest_sha256', 'binding', 'runtimes'))
     def is_hash(value):
         return type(value) is str and re.fullmatch(r'[0-9a-f]{64}', value) is not None
@@ -131,7 +142,8 @@ def validate_workload(header):
             require(space['context'] == [64] and space['memory'] == ['stream'],
                     'workload_plan_mismatch')
         require(all(base[k] == allowed_base[k] for k in keys[workload] - {'engine'}) and
-                header['route']['initial_engine'] == 'dense', 'workload_plan_mismatch')
+                initial == 'dense' and set(options) <= set(allowed['engine']),
+                'workload_plan_mismatch')
     elif workload == 'device-lab/gguf/1':
         require(set(runtimes) == {'llama-cpp-python'}, 'runtime_mismatch')
         variants = set(space['variant'])
@@ -145,17 +157,17 @@ def validate_workload(header):
     else:
         allowed_runtime = {'numpy', 'onnx', 'onnxruntime', 'onnxruntime-gpu', 'openvino'}
         require({'numpy', 'onnx'} <= set(runtimes) <= allowed_runtime, 'runtime_mismatch')
-        allowed = {'engine': {'onnxruntime', 'onnxruntime-cuda', 'openvino'},
-                   'padding': {'context', 'bucket'}, 'memory': {'default', 'optimized'}}
-        for key, options in allowed.items():
-            require(all(type(v) is str and v in options for v in space[key]), 'invalid_workload_shape')
+        allowed = {'padding': {'context', 'bucket'}, 'memory': {'default', 'optimized'}}
+        for key, choices in allowed.items():
+            require(all(type(v) is str and v in choices for v in space[key]), 'invalid_workload_shape')
         require(all(type(v) is str and re.fullmatch(r'[a-zA-Z0-9_-]{1,32}', v)
                     for v in space['model']) and
                 all(type(v) is int and 1 <= v <= 8192 for v in space['context']),
                 'invalid_workload_shape')
         engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
                            'openvino': 'openvino'}
-        require(all(engine_packages[v] in runtimes for v in space['engine']), 'runtime_mismatch')
+        require(initial in ('onnxruntime', 'openvino') and
+                all(engine_packages.get(v) in runtimes for v in options), 'runtime_mismatch')
 
 
 def replay(stream, expected_tip):
