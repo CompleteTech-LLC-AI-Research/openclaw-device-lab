@@ -140,11 +140,14 @@ class HostBridge:
             raise BridgeError('already_running')
         sock = None
         try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(10)
-            sock.connect(_PATH)
-            if _uid(sock) != 0:
-                raise BridgeError('untrusted_service')
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(10)
+                sock.connect(_PATH)
+                if _uid(sock) != 0:
+                    raise BridgeError('untrusted_service')
+            except OSError as exc:
+                raise BridgeError('service_unavailable') from exc
             self._sock = sock
             if self._request({'op': 'begin'}) is not True:
                 raise BridgeError('service_refused')

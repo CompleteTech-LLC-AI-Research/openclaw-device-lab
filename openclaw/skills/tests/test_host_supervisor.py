@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
-from host_controls import Controller, Hold
+from host_controls import Controller, Hold, _journal
 import host_bridge
 from host_supervisor import SupervisorService, _Proxy
 
@@ -100,8 +100,7 @@ class Tests(unittest.TestCase):
     def journal(self):
         record = {'version': 1, 'enrollment': None, 'id': 'a' * 32, 'original': {'vm_swappiness': 40},
                   'target': {'vm_swappiness': 20}}
-        Path(self.temp.name, 'transaction.json').write_text(
-            json.dumps(record, sort_keys=True, separators=(',', ':')))
+        Path(self.temp.name, 'transaction.json').write_bytes(_journal(record))
         os.chmod(Path(self.temp.name, 'transaction.json'), 0o600)
         self.backend.values['vm_swappiness'] = 20
 

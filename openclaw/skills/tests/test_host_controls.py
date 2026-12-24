@@ -182,6 +182,20 @@ class HostControls(unittest.TestCase):
                 pass
         self.assertEqual(self.backend.writes, [])
 
+    def test_recover_rejects_valid_looking_corruption_and_out_of_policy_target(self):
+        journal = Path(self.tmp.name) / 'transaction.json'
+        record = dict(version=1, id='a' * 32, enrollment=None, original={'vm_swappiness': 60},
+                      target={'vm_swappiness': 20})
+        for raw, observed in ((host._journal(record).replace(b':60}', b':50}'), 20),
+                              (host._journal(dict(record, target={'vm_swappiness': 25})), 25)):
+            journal.write_bytes(raw)
+            journal.chmod(0o600)
+            self.backend.values['vm_swappiness'] = observed
+            with self.assertRaisesRegex(host.Hold, 'invalid_journal'):
+                self.controller.recover()
+            self.assertEqual(journal.read_bytes(), raw)
+            self.assertEqual(self.backend.writes, [])
+
     def test_recovery_rejects_other_enrollment_without_writes(self):
         for bad in ('A' * 64, '0' * 63, 'g' * 64, 1):
             with self.assertRaises(ValueError):

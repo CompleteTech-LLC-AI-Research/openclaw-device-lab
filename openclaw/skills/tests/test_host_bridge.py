@@ -56,6 +56,12 @@ class ClientSocket:
 
 
 class BridgeTests(unittest.TestCase):
+    def test_unreachable_service_is_a_hold(self):
+        with patch.object(bridge.socket, 'socket', side_effect=FileNotFoundError()):
+            with self.assertRaisesRegex(bridge.BridgeError, 'service_unavailable'):
+                with bridge.HostBridge().run():
+                    self.fail('unexpected lease')
+
     def start_server(self, controller, uid=42):
         client, server = socket.socketpair()
         failures = []

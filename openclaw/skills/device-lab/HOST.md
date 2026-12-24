@@ -55,7 +55,7 @@ host_supervisor.py
 
 ## Recovery and refusal
 
-The parent first fences previous service workers and checks for a pending journal. Only the original enrollment can restore it. A stale or corrupt journal, a changed policy or release, an unknown third value, unverifiable readback, or a failed recovery requires administrator investigation. Preserve the evidence and stop. Do not delete the transaction file, bypass the lock, force a write, relax the policy or retry a campaign. A manager restart limit or stopped service may require local intervention.
+The parent first fences previous service workers and checks for a pending journal. Recovery checks the content checksum, enrollment and permitted target values before restoring the recorded original values. A stale or corrupt journal, a changed policy or release, an unknown third value, unverifiable readback, or a failed recovery requires administrator investigation. Preserve the evidence and stop. Do not delete the transaction file, bypass the lock, force a write, relax the policy or retry a campaign. A manager restart limit or stopped service may require local intervention.
 
 For a normal interrupt the client attempts to finish the active arm. A disconnected client leaves restoration to the service. The parent withholds the final success reply until it has ended the lease, fenced the privileged worker and checked the journal. A missing reply leaves no usable outcome. The controller never installs a winner, edits the boot configuration, flashes firmware or accepts a path, script, command or execution policy from the agent.
 

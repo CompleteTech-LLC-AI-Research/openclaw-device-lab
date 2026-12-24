@@ -62,6 +62,12 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii')
 
 
+def _journal(record):
+    # Detect accidental corruption even when it produces another valid integer.
+    # Authenticity still depends on the protected, single-writer directory.
+    return _encode({**record, 'sha256': hashlib.sha256(_encode(record)).hexdigest()})
+
+
 class _Receipt:
     __slots__ = ('owner', 'record', 'digest')
     def __init__(self, owner, record):
@@ -174,7 +180,7 @@ class Controller:
         os.fsync(self._dir_fd)
 
     def _save(self, record):
-        raw = _encode(record)
+        raw = _journal(record)
         fd = os.open('transaction.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                      os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=self._dir_fd)
         try:
@@ -198,19 +204,23 @@ class Controller:
             raise Hold('invalid_journal')
         try:
             r = json.loads(raw)
-            if (type(r) is not dict or set(r) != {'version', 'id', 'original', 'target', 'enrollment'} or
+            if (type(r) is not dict or
+                set(r) != {'version', 'id', 'original', 'target', 'enrollment', 'sha256'} or
                 type(r['version']) is not int or r['version'] != 1 or r['enrollment'] != self.enrollment or
                 type(r['id']) is not str or len(r['id']) != 32 or
                 any(c not in '0123456789abcdef' for c in r['id']) or
                 type(r['original']) is not dict or type(r['target']) is not dict or
                 not r['original'] or set(r['original']) != set(r['target']) or
-                not set(r['original']) <= _SPECS.keys()):
+                not set(r['original']) <= self.allowed.keys()):
                 raise ValueError()
+            del r['sha256']
             for name in r['original']:
                 lo, hi = _SPECS[name][1:]
                 if any(type(v) is not int or not lo <= v <= hi for v in (r['original'][name], r['target'][name])):
                     raise ValueError()
-            if _encode(r) != raw:
+                if r['target'][name] not in (r['original'][name], *self.allowed[name]):
+                    raise ValueError()
+            if _journal(r) != raw:
                 raise ValueError()
             return r
         except (ValueError, TypeError, KeyError, UnicodeError):
