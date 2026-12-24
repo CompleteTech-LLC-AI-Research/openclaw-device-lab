@@ -61,3 +61,14 @@
 !/openclaw/skills/tests/
 /openclaw/skills/tests/*
 !/openclaw/skills/tests/test_cpu.py
+!/openclaw/skills/device-lab/scripts/search.py
+!/openclaw/skills/device-lab/scripts/system_tuning.py
+!/openclaw/skills/device-lab/scripts/kernels.py
+!/openclaw/skills/device-lab/scripts/model.py
+!/openclaw/skills/device-lab/scripts/worker.py
+!/openclaw/skills/device-lab/scripts/tune.py
+!/openclaw/skills/tests/test_search.py
+!/openclaw/skills/tests/test_system_tuning.py
+!/openclaw/skills/tests/test_kernels.py
+!/openclaw/skills/tests/test_model.py
+!/openclaw/skills/tests/test_tune.py
