@@ -97,8 +97,9 @@ class _CuPyBackend:
                 kernel = cp.RawKernel(_SOURCE, 'exact_scores')
                 _memory(self, 0)
                 kernel(((n * classes + block_size - 1) // block_size,), (block_size,),
-                       (w, x, out, n, classes, features))
+                       (w, x, out, cp.int32(n), cp.int32(classes), cp.int32(features)))
                 cp.cuda.get_current_stream().synchronize()
+                _memory(self, 0)
                 result = out.get().tolist()
             return result, {'dispatches': 1, 'synchronized': True, 'block_size': block_size}
         finally:

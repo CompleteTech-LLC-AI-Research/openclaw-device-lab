@@ -69,6 +69,37 @@ class InstalledTuning(unittest.TestCase):
         self.assertIsNone(replay['recommendation'])
         self.assertFalse(replay['trials'])
 
+    def test_installation_change_withholds_recommendation(self):
+        raw = self.invoke('baseline')
+        implementation = self.script.with_name('model.py')
+        original = implementation.read_bytes()
+        try:
+            implementation.write_bytes(original + b'\n# updated\n')
+            replay = json.loads(self.invoke('verify', data=raw, code=3))
+            self.assertFalse(replay['matches_install'])
+            self.assertIsNone(replay['recommendation'])
+        finally:
+            implementation.write_bytes(original)
+
+    def test_change_during_last_arm_prevents_outcome(self):
+        # Inject drift in a disposable installed copy, never in the source tree.
+        implementation = self.script.with_name('system_tuning.py')
+        original = implementation.read_bytes()
+        try:
+            implementation.write_bytes(original + b"""
+_real_runner = run_worker
+def run_worker(*args):
+    result = _real_runner(*args)
+    with Path(__file__).open('a') as out:
+        out.write('# drift')
+    return result
+""")
+            raw = self.invoke('baseline', code=3)
+            self.assertEqual(json.loads(raw.splitlines()[-1])['data']['kind'], 'drift_hold')
+            self.assertIsNone(json.loads(self.invoke('verify', data=raw, code=3))['recommendation'])
+        finally:
+            implementation.write_bytes(original)
+
     def test_incomplete_install_refused_before_trial(self):
         worker = self.script.with_name('worker.py')
         hidden = self.root / 'worker.py'

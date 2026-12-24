@@ -95,9 +95,16 @@ def replay(stream, expected_tip):
     report['events'] = events
     require(canonical(report['plan']) == canonical(header['plan']) and
             search.verify_report(report), 'replay_failed')
-    emit(dict(status='replayed', tip=chain.tip, schema=SCHEMA, workload=header['workload'],
-              matches_install=build_digest() == header['build'], **summary(report)))
-    return 0 if report['stop'] in GOOD_STOPS else 3
+    try:
+        matches = build_digest() == header['build']
+    except (Invalid, OSError):
+        matches = False
+    result = summary(report)
+    if not matches:
+        result['recommendation'] = None
+    emit(dict(status='replayed' if matches else 'installation_hold', tip=chain.tip,
+              schema=SCHEMA, workload=header['workload'], matches_install=matches, **result))
+    return 0 if matches and report['stop'] in GOOD_STOPS else 3
 
 
 def campaign(args):
@@ -125,13 +132,25 @@ def campaign(args):
     evidence = Evidence()
     evidence.send('plan', header)
 
+    def unchanged():
+        try:
+            return build_digest() == build and digest(system.parent_state()) == state
+        except (Invalid, OSError):
+            return False
+
     def runner(config, split, seed, timeout_s):
-        require(build_digest() == build and digest(system.parent_state()) == state, 'drift')
+        require(unchanged(), 'drift')
         payload = dict(controls=state, build=build, config=config, split=split,
                        seed=seed, cuda=args.cuda)
-        return system.run_worker(payload, min(300, timeout_s))
+        result = system.run_worker(payload, min(300, timeout_s))
+        if not unchanged():
+            return {'error': 'control_drift', 'restored': False}
+        return result
 
     report = search.search(**plan, runner=runner, on_event=lambda e: evidence.send('event', e))
+    if not unchanged():
+        evidence.send('event', {'kind': 'drift_hold'})
+        return 3
     # Emit events once. Replay restores them before independently walking every arm.
     del report['events']
     evidence.send('outcome', report)
