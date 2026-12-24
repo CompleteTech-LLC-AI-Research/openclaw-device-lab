@@ -117,11 +117,79 @@ def _features(text, context):
     return counts
 
 
+def _private_manifest(manifest):
+    """Validate the complete operator model and every supplied cohort."""
+    if type(manifest) is not dict or set(manifest) != {'schema', 'weights', 'cases'}:
+        raise ValueError('invalid manifest keys')
+    if manifest['schema'] != 'device-lab/linear/1':
+        raise ValueError('invalid schema')
+    weights = manifest['weights']
+    if type(weights) is not list or len(weights) != CLASSES:
+        raise ValueError('invalid weights')
+    seen_rows = set()
+    for row in weights:
+        if (type(row) is not list or len(row) != FEATURES or
+                any(type(v) is not int or not -7 <= v <= 7 for v in row) or not any(row)):
+            raise ValueError('invalid weight row')
+        key = tuple(row)
+        if key in seen_rows:
+            raise ValueError('aliased weight row')
+        seen_rows.add(key)
+    groups = manifest['cases']
+    if type(groups) is not dict or not {'baseline', 'dev'} <= set(groups):
+        raise ValueError('invalid cases')
+    seen = set()
+    for split, cases in groups.items():
+        if type(split) is not str or not (split in ('baseline', 'dev') or
+                                          re.fullmatch(r'confirm-[1-9][0-9]*', split)):
+            raise ValueError('invalid case split')
+        if type(cases) is not list or not cases:
+            raise ValueError('invalid case group')
+        for case in cases:
+            if type(case) is not dict or set(case) != {'tokens', 'label'}:
+                raise ValueError('invalid case')
+            tokens, label = case['tokens'], case['label']
+            if (type(tokens) is not list or not 1 <= len(tokens) <= 64 or
+                    any(type(v) is not int or not 0 <= v < FEATURES for v in tokens) or
+                    type(label) is not int or not 0 <= label < CLASSES):
+                raise ValueError('invalid case values')
+            key = tuple(sorted(tokens))
+            if key in seen:
+                raise ValueError('duplicate case sequence')
+            seen.add(key)
+    return weights, groups
+
+
+def private_plan(manifest, *, cuda=False):
+    _private_manifest(manifest)
+    base, axes = plan(cuda=cuda)
+    base['context'] = 64
+    # Distinct supplied sequences make the feature cache incapable of a hit.
+    axes['context'] = [64]
+    axes['memory'] = ['stream']
+    return base, axes
+
+
 def measure(config, split, seed):
     _validate(config, split, seed)
     cases = _cases(split, seed)
     digest = sha256(json.dumps(cases, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    weights = _train()
+    return _run(_train(), cases, config, digest, private=False)
+
+
+def private_measure(manifest, config, split, seed):
+    weights, groups = _private_manifest(manifest)
+    _validate(config, split, seed)
+    if config['context'] != 64 or config['memory'] != 'stream':
+        raise ValueError('invalid operator configuration')
+    if split not in groups:
+        raise ValueError('missing case split')
+    cases = groups[split]
+    digest = sha256(json.dumps(cases, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return _run(weights, cases, config, digest, private=True)
+
+
+def _run(weights, cases, config, digest, *, private):
     packed = _pack(weights, config['precision'])
     decoded = _unpack(packed, config['precision'])
     if decoded != weights:
@@ -129,14 +197,19 @@ def measure(config, split, seed):
     cache = {}
     rows = []
     cache_hits = 0
-    # Cache keys reflect actual token windows, not labels or predictions.
     for case in cases:
-        key = ' '.join(case['text'].split()[:config['context']])
+        if private:
+            # Every token is scored; context is an upper bound, not padding.
+            if len(case['tokens']) > config['context']:
+                raise ValueError('context truncates supplied tokens')
+            key = tuple(case['tokens'])
+        else:
+            key = ' '.join(case['text'].split()[:config['context']])
         if config['memory'] == 'cached' and key in cache:
             features = cache[key]
             cache_hits += 1
         else:
-            features = _features(case['text'], config['context'])
+            features = Counter(key) if private else _features(case['text'], config['context'])
             if config['memory'] == 'cached':
                 cache[key] = features
         rows.append(features)
