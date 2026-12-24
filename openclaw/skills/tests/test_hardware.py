@@ -1,8 +1,10 @@
 """Offline hardware tests using only synthetic OS and filesystem sources."""
 import copy
+import io
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
 import hardware
@@ -155,6 +157,32 @@ class HardwareTests(unittest.TestCase):
         self.assertIsNone(hardware.probe(f)['cpu']['features'])
         f.files['/proc/cpuinfo'] = '\n\n'.join('processor: %d\nFeatures: neon asimd' % n for n in range(4))
         self.assertEqual(hardware.probe(f)['cpu']['features'], ['asimd', 'neon'])
+
+    def test_large_cpuinfo_uses_bounded_reader_and_requires_complete_records(self):
+        class BoundedFake(Fake):
+            def affinity(self): return list(range(64))
+            def read(self, path):
+                if path == '/proc/cpuinfo':
+                    return hardware.Source.read(self, path)
+                return super().read(path)
+
+        def features(raw):
+            with patch('builtins.open', return_value=io.BytesIO(raw)):
+                return hardware.probe(BoundedFake())['cpu']['features']
+
+        rows = [f'processor: {n}\nmodel name: {"x" * 1200}\n'
+                f'flags: sse4_2 {"avx2" if n != 63 else ""}\n' for n in range(64)]
+        raw = '\n'.join(rows).encode('ascii')
+        self.assertGreater(len(raw), hardware._MAX_READ)
+        self.assertEqual(features(raw), ['sse4_2'])
+        self.assertIsNone(features(raw[:-1]))
+        self.assertIsNone(features(raw.replace(b'processor: 63', b'processor: invalid')))
+        with patch.object(hardware, '_MAX_CPUINFO_READ', len(raw)):
+            self.assertEqual(features(raw), ['sse4_2'])
+            self.assertIsNone(features(raw + b'\n'))
+        with patch('builtins.open', return_value=io.BytesIO(b'x' * (hardware._MAX_READ + 1))):
+            with self.assertRaises(ValueError):
+                hardware.Source().read('/proc/meminfo')
 
     def test_gpu_vendor_counts_and_no_readiness(self):
         f = Fake()

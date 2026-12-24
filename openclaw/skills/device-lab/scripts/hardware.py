@@ -10,6 +10,9 @@ from pathlib import PurePosixPath
 
 SCHEMA = 'device-lab/hardware/1'
 _MAX_READ = 65536
+# cpuinfo grows with the number of logical processors; keep a separate finite
+# limit without increasing the limits for cgroup, memory, or device files.
+_MAX_CPUINFO_READ = 8 * 1024 * 1024
 _MAX_ENTRIES = 4096
 _VENDORS = {'0x10de': 'nvidia', '0x1002': 'amd', '0x8086': 'intel'}
 
@@ -37,10 +40,13 @@ class Source:
         return None if value == resource.RLIM_INFINITY else value
 
     def read(self, path):
+        limit = _MAX_CPUINFO_READ if path == '/proc/cpuinfo' else _MAX_READ
         with open(path, 'rb') as stream:
-            raw = stream.read(_MAX_READ + 1)
-        if len(raw) > _MAX_READ:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
             raise ValueError('oversized')
+        if path == '/proc/cpuinfo' and not raw.endswith(b'\n'):
+            raise ValueError('truncated cpu info')
         return raw.decode('ascii')
 
     def listdir(self, path):
