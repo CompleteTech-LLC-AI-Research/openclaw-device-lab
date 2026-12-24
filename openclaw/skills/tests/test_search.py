@@ -149,6 +149,86 @@ class SearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_search(max_trials=True)
 
+    def test_coverage_fairness_early_rejection_and_replay(self):
+        base = {'engine': 0, 'model': 0, 'vm_swappiness': 0,
+                'sched_autogroup_enabled': 0, 'affinity': 0, 'fixed': 0}
+        space = {k: [0, 1] for k in base}
+        space['fixed'] = [0]
+        def tie(c, s, seed, timeout):
+            return dict(elapsed_ns=100, correct=1, total=1, peak_bytes=1,
+                        effective=c, case_digest=hashlib.sha256(s.encode()).hexdigest(),
+                        restored=True, details={})
+        r = search(base, space, tie, strategy='coverage', clock=Ticks(),
+                   max_trials=3, plateau=10)
+        changes = [next(k for k in base if t['candidate'][k] != t['before'][k])
+                   for t in r['trials']]
+        self.assertEqual(changes, ['engine', 'model', 'sched_autogroup_enabled'])
+        self.assertTrue(all(len(t['samples']) == 2 for t in r['trials']))
+        self.assertTrue(r['coverage']['fixed']['fixed'])
+        self.assertEqual(r['coverage']['engine']['candidate_count'], 1)
+        self.assertEqual(r['coverage']['engine']['attempted'], [1])
+        self.assertEqual(r['coverage']['affinity']['deferred'],
+                         [{'value': 1, 'reason': 'trial_limit'}])
+        self.assertTrue(verify_report(r))
+        altered = copy.deepcopy(r)
+        altered['coverage']['engine']['candidate_count'] = 0
+        self.assertFalse(verify_report(altered))
+
+    def test_coverage_does_not_reverse_and_explores_combinations(self):
+        def faster(c, s, seed, timeout):
+            elapsed = 100 - 20 * c['engine'] - 10 * c['memory']
+            return dict(elapsed_ns=elapsed, correct=1, total=1, peak_bytes=1,
+                        effective=c, case_digest=hashlib.sha256(s.encode()).hexdigest(),
+                        restored=True, details={})
+        r = search({'engine': 0, 'memory': 0}, {'engine': [0, 1], 'memory': [0, 1]},
+                   faster, strategy='coverage', clock=Ticks(), max_trials=5)
+        self.assertEqual([t['candidate'] for t in r['trials']],
+                         [{'engine': 1, 'memory': 0}, {'engine': 1, 'memory': 1},
+                          {'engine': 0, 'memory': 1}])
+        self.assertEqual(r['incumbent'], {'engine': 1, 'memory': 1})
+        self.assertEqual(r['stop'], 'space_exhausted')
+        self.assertTrue(verify_report(r))
+
+    def test_coverage_consumes_failed_confirmation_and_preserves_classic(self):
+        def failing_confirmation(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            if s.startswith('confirm-'):
+                r['case_digest'] = hashlib.sha256(b'confirmation').hexdigest()
+                if c['x'] == 2:
+                    r['correct'] = 3
+            elif c['x'] == 3:
+                r['elapsed_ns'] = 80
+            return r
+        r = search({'x': 1}, {'x': [1, 2, 3]}, failing_confirmation,
+                   strategy='coverage', clock=Ticks())
+        self.assertEqual([t['reason'] for t in r['trials']],
+                         ['quality_failed', 'confirmation_not_fresh'])
+        self.assertTrue(verify_report(r))
+        classic = self.run_search()
+        self.assertNotIn('strategy', classic['plan'])
+        self.assertNotIn('coverage', classic)
+        with self.assertRaises(ValueError):
+            self.run_search(strategy='unknown')
+
+    def test_coverage_budget_and_quarantine_are_replayable(self):
+        r = search({'x': 1}, {'x': [1, 2]}, runner, strategy='coverage',
+                   seconds=1, clock=Ticks(400_000_000))
+        self.assertEqual(r['stop'], 'budget_exhausted')
+        self.assertEqual(r['coverage']['x']['deferred'],
+                         [{'value': 2, 'reason': 'budget_exhausted'}])
+        self.assertTrue(verify_report(r))
+
+        def broken(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            if s == 'dev' and c['x'] == 2:
+                r['restored'] = False
+            return r
+        r = self.run_search(broken, strategy='coverage')
+        self.assertEqual(r['stop'], 'quarantine')
+        self.assertEqual(r['incumbent'], {'x': 1})
+        self.assertEqual(r['coverage']['x']['attempted'], [2])
+        self.assertTrue(verify_report(r))
+
 
 if __name__ == '__main__':
     unittest.main()

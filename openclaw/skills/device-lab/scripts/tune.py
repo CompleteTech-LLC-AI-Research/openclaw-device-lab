@@ -1,5 +1,6 @@
 """Bounded autonomous local inference search and offline decision replay."""
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -14,13 +15,18 @@ import profiles
 import search
 import admission
 import hardware
+from host_bridge import BridgeError, HostBridge
+import host_trials
 import routing
 if sys.platform == 'linux':
     import system_tuning as system
 
-SCHEMA = 'device-lab/tuning/2'
+SCHEMA = 'device-lab/tuning/3'
+PRIOR = ('device-lab/tuning/1', 'device-lab/tuning/2')
 FILES = ('core', 'search', 'model', 'kernels', 'system_tuning', 'worker', 'tune',
-         'profiles', 'engines', 'gguf_adapter', 'hardware', 'routing', 'admission')
+         'profiles', 'engines', 'gguf_adapter', 'hardware', 'routing', 'admission',
+         'host_trials', 'host_bridge', 'host_controls', 'host_supervisor', 'host_service',
+         'host_authority')
 GOOD_STOPS = ('trial_limit', 'plateau', 'space_exhausted')
 MAX_LOG = 32 * 1024 * 1024
 
@@ -79,6 +85,7 @@ def summary(report):
     if any(e.get('decision') == 'baseline' for e in report['events']):
         rate = vu_rate(base['correct'], base['elapsed_ns'])
     return dict(stop=report['stop'], trials=rows, elapsed_ns=report['elapsed_ns'],
+                coverage=report.get('coverage'),
                 baseline_correct_per_min_ratio=rate,
                 recommendation=report['incumbent'] if report['stop'] in GOOD_STOPS else None,
                 deployed=False)
@@ -89,6 +96,7 @@ def replay(stream, expected_tip):
     header = report = None
     events = []
     probes = []
+    receipts = []
     remaining = MAX_LOG
     while raw := stream.readline(remaining + 1):
         remaining -= len(raw)
@@ -100,11 +108,13 @@ def replay(stream, expected_tip):
         if header is None and kind in ('probe_begin', 'probe_end'):
             probes.append((kind, data))
         elif header is None:
-            require(kind == 'plan' and data['schema'] in ('device-lab/tuning/1', SCHEMA),
+            require(kind == 'plan' and data['schema'] in (*PRIOR, SCHEMA),
                     'invalid_plan')
             header = data
         elif kind == 'event':
             events.append(data)
+        elif kind == 'host_restore':
+            receipts.append((len(events), data))
         elif kind == 'outcome':
             report = data
         else:
@@ -120,12 +130,21 @@ def replay(stream, expected_tip):
     report['events'] = events
     require(canonical(report['plan']) == canonical(header['plan']) and
             search.verify_report(report), 'replay_failed')
-    if header['schema'] == SCHEMA:
+    if header['schema'] != PRIOR[0]:
         admission.validate_route(header, probes, events)
         require(hardware.identity(header['hardware']) == header['capability_sha256'],
                 'capability_mismatch')
     else:
         require(not probes, 'unexpected_probes')
+    if header['schema'] == SCHEMA:
+        require(header['plan'].get('strategy') == 'coverage', 'strategy_mismatch')
+        try:
+            host_trials.verify(header, events, receipts)
+        except BridgeError as exc:
+            raise Invalid('invalid_host_receipt') from exc
+    else:
+        require(not receipts and not host_trials.AXES.intersection(header['plan']['space']),
+                'unexpected_host')
     try:
         matches = header['schema'] == SCHEMA and build_digest() == header['build']
     except (Invalid, OSError):
@@ -136,7 +155,8 @@ def replay(stream, expected_tip):
     selected = admission.engine(result['recommendation']) if result['recommendation'] else None
     emit(dict(status='replayed' if matches else 'installation_hold', tip=chain.tip,
               schema=header['schema'], workload=header['workload'], matches_install=matches,
-              selected_backend=selected, selection=header.get('route', {}).get('selection'), **result))
+              selected_backend=selected, selection=header.get('route', {}).get('selection'),
+              host=header.get('host'), verified_transactions=len(receipts), **result))
     return 0 if matches and report['stop'] in GOOD_STOPS else 3
 
 
@@ -152,18 +172,22 @@ def campaign(args):
     defaults, controls = system.control_space()
     base.update(defaults)
     space.update(controls)
-    if args.axes is not None:
-        axes = args.axes.split(',')
-        require(len(set(axes)) == len(axes) and set(axes) <= space.keys(), 'invalid_axes')
+    axes = args.axes.split(',') if args.axes is not None else None
+    requested = host_trials.requested(axes, args.host_controls)
+    if axes is not None:
+        require(len(set(axes)) == len(axes) and set(axes) <= space.keys() | set(requested),
+                'invalid_axes')
         if 'engine' not in axes and mode in ('cuda', 'rocm'):
             pinned, _, _ = routing.choose(base, space, mode)
             space['engine'] = [base['engine'], pinned['engine']]
         space = {k: choices if k in axes or (k == 'engine' and mode in ('cuda', 'rocm'))
                  else [base[k]] for k, choices in space.items()}
-    plan = dict(base=base, space=space, max_trials=0 if args.action == 'baseline' else args.trials,
+    plan = dict(base=base, space=space, strategy='coverage',
+                max_trials=0 if args.action == 'baseline' else args.trials,
                 seconds=args.seconds, plateau=args.plateau, min_gain_pct=args.gain_pct,
                 max_peak_bytes=args.peak_mib * 1024 * 1024)
     search.validate_plan(**plan)
+    require(not requested or (args.trials > 0 and args.seconds > 3), 'host_budget')
     missing = []
     if profile is not None:
         missing = [n for n in range(1, plan['max_trials'] + 1)
@@ -179,12 +203,42 @@ def campaign(args):
     capability = hardware.identity(inventory)
     evidence = Evidence()
     start = time.monotonic_ns()
+    # Validate device selection before acquiring any host lease.
+    admission.prepare(base, space, mode, args.device_index, run=None,
+                      emit=evidence.send, deadline=start, build=build, state=state)
+    session = HostBridge().run() if requested and args.action == 'run' else nullcontext()
+    with session as service:
+        lane = None
+        host = {'state': 'off'}
+        if service is not None:
+            lane = host_trials.Lane(service, requested, axes is not None, evidence.send)
+            base.update(lane.base)
+            space.update(lane.space)
+            host = dict(state='enrolled', axes=sorted(lane.space))
+        elif requested:
+            host = dict(state='pending_lease', axes=requested)
+        result = execute(args, profile, mode, plan, missing, build, state, masks, inventory,
+                         capability, evidence, start, lane, host)
+    # A failed lease release must never leave a replayable recommendation.
+    if type(result) is int:
+        return result
+    if time.monotonic_ns() >= start + args.seconds * 1_000_000_000 and result['stop'] in GOOD_STOPS:
+        evidence.send('event', {'kind': 'deadline_hold'})
+        return 3
+    del result['events']
+    evidence.send('outcome', result)
+    return 0 if result['stop'] in GOOD_STOPS else 3
+
+
+def execute(args, profile, mode, plan, missing, build, state, masks, inventory, capability,
+            evidence, start, lane, host):
+    search.validate_plan(**plan)
     plan['base'], plan['space'], route = admission.prepare(
-        base, space, mode, args.device_index,
+        plan['base'], plan['space'], mode, args.device_index,
         run=None if args.action == 'plan' else system.run_worker, emit=evidence.send,
         deadline=start + plan['seconds'] * 1_000_000_000, build=build, state=state)
     search.validate_plan(**plan)
-    header = dict(schema=SCHEMA, build=build, workload=profiles.name(profile),
+    header = dict(schema=SCHEMA, build=build, workload=profiles.name(profile), host=host,
                   manifest_sha256=args.manifest_sha256, binding=digest(profile),
                   missing_confirmations=missing, runtimes=profiles.versions(profile),
                   hardware=inventory, capability_sha256=capability, route=route,
@@ -203,7 +257,7 @@ def campaign(args):
         except (Invalid, OSError):
             return False
 
-    def runner(config, split, seed, timeout_s):
+    def measure(config, split, seed, timeout_s):
         require(unchanged(), 'drift')
         target = admission.engine(config)
         require(target in route['selection']['permitted_backends'], 'backend_not_admitted')
@@ -217,6 +271,13 @@ def campaign(args):
             return {'error': 'control_drift', 'restored': False}
         return result
 
+    def runner(config, split, seed, timeout_s):
+        if lane is None:
+            return measure(config, split, seed, timeout_s)
+        require(unchanged(), 'drift')
+        return lane.measure(config, timeout_s,
+                            lambda local, limit: measure(local, split, seed, limit))
+
     # Include admission and selection in the wall budget and evidence replay.
     first_tick = [start]
     report = search.search(**plan, runner=runner, on_event=lambda e: evidence.send('event', e),
@@ -224,10 +285,10 @@ def campaign(args):
     if not unchanged() or hardware.identity(hardware.probe()) != capability:
         evidence.send('event', {'kind': 'drift_hold'})
         return 3
-    # Emit events once. Replay restores them before independently walking every arm.
-    del report['events']
-    evidence.send('outcome', report)
-    return 0 if report['stop'] in GOOD_STOPS else 3
+    if lane is not None and (lane.pending or report['stop'] == 'quarantine'):
+        evidence.send('event', {'kind': 'recovery_hold'})
+        return 3
+    return report
 
 
 def main():
@@ -243,13 +304,15 @@ def main():
                             help='CPU by default, auto compares authorized GPUs, pins refuse fallback')
         p.add_argument('--device-index', type=int, help='GPU ordinal within current visibility masks')
         if action != 'baseline':
+            p.add_argument('--host-controls', action='store_true',
+                           help='include separately enrolled Linux controls, preview only in plan')
             p.add_argument('--trials', type=int, default=12)
             p.add_argument('--plateau', type=int, default=10)
             p.add_argument('--gain-pct', type=int, default=5)
             p.add_argument('--axes', help='comma-separated subset of plan fields')
             policy.add_argument('--cuda', action='store_true', help='legacy opt-in CPU plus CUDA')
         else:
-            p.set_defaults(trials=0, plateau=1, gain_pct=5, axes=None, cuda=False)
+            p.set_defaults(trials=0, plateau=1, gain_pct=5, axes=None, cuda=False, host_controls=False)
         p.add_argument('--seconds', type=int, default=60)
         p.add_argument('--manifest-sha256', metavar='PIN',
                        help='read private ONNX or GGUF manifest from stdin with a trusted SHA-256 pin')
@@ -263,6 +326,9 @@ def main():
         if args.action == 'verify':
             return replay(sys.stdin.buffer, args.tip)
         return campaign(args)
+    except BridgeError:
+        print('Host admission or restoration unverified. Hold for the enrolled service.', file=sys.stderr)
+        return 3
     except routing.RoutingError as exc:
         print('Backend selection refused. ' + str(exc), file=sys.stderr)
         return 3

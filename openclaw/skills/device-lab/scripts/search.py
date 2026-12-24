@@ -40,7 +40,8 @@ def _config(v):
         raise ValueError('invalid_config')
 
 
-def validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_peak_bytes):
+def validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_peak_bytes,
+                  strategy='classic'):
     _config(base)
     if type(space) is not dict or not space or set(space) != set(base):
         raise ValueError('invalid_space')
@@ -58,6 +59,8 @@ def validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_p
     _integer(plateau, 1, 128)
     _integer(min_gain_pct, 1, 100)
     _integer(max_peak_bytes, 1, 2**63-1)
+    if strategy not in ('classic', 'coverage') or type(strategy) is not str:
+        raise ValueError('invalid_strategy')
 
 
 def _result(result, config, peak):
@@ -100,13 +103,16 @@ def _result(result, config, peak):
 
 def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
            min_gain_pct=5, max_peak_bytes=8 * 1024 * 1024,
-           clock=time.monotonic_ns, on_event=None):
-    validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_peak_bytes)
+           clock=time.monotonic_ns, on_event=None, strategy='classic'):
+    validate_plan(base, space, max_trials, seconds, plateau, min_gain_pct, max_peak_bytes,
+                  strategy)
     if not callable(runner) or not callable(clock) or (on_event is not None and not callable(on_event)):
         raise ValueError('invalid_callback')
     base, space = copy.deepcopy(base), copy.deepcopy(space)
     plan = dict(base=base, space=space, max_trials=max_trials, seconds=seconds,
                 plateau=plateau, min_gain_pct=min_gain_pct, max_peak_bytes=max_peak_bytes)
+    if strategy != 'classic':
+        plan['strategy'] = strategy
     trace, events, trials = [], [], []
     def now():
         n = clock()
@@ -157,11 +163,17 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
     priority = {'engine': 0, 'variant': 1, 'model': 1, 'quantization': 2,
                 'precision': 2, 'context': 3, 'memory': 4, 'affinity': 6,
                 'scheduler': 6, 'nice_delta': 6, 'address_mib': 6}
+    if strategy == 'coverage':
+        priority.update(vm_swappiness=6, sched_autogroup_enabled=6, affinity=7,
+                        scheduler=7, nice_delta=7, address_mib=7)
     axes = sorted(space, key=lambda key: (priority.get(key, 5), key))
     axis_cursor = 0
     tried = set()
     misses = 0
     consumed_confirms = set()
+    visited = {_wire(base)}
+    counts = {key: 0 for key in axes}
+    attempted = {key: [] for key in axes}
     while stop is None and len(trials) < max_trials and misses < plateau:
         candidate = None
         for offset in range(len(axes)):
@@ -171,9 +183,13 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
                 proposed = dict(incumbent)
                 proposed[axis] = value
                 key = (_wire(incumbent), _wire(proposed))
-                if _wire(proposed) != _wire(incumbent) and key not in tried:
+                eligible = (_wire(proposed) not in visited if strategy == 'coverage'
+                            else key not in tried)
+                if _wire(proposed) != _wire(incumbent) and eligible:
                     candidate = proposed
                     tried.add(key)
+                    selected_axis = axis
+                    counts[axis] += 1
                     axis_cursor = (idx + 1) % len(axes)
                     break
             if candidate is not None:
@@ -200,6 +216,16 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
                                      split, seed, number, lane)
                 trial['samples'].append(dict(split=split, seed=seed, lane=lane,
                                              result=result, status=status))
+                if strategy == 'coverage' and lane == 'candidate' and result is not None:
+                    visited.add(_wire(candidate))
+                    value = candidate[selected_axis]
+                    if _wire(value) not in {_wire(v) for v in attempted[selected_axis]}:
+                        attempted[selected_axis].append(value)
+                if (strategy == 'coverage' and split.startswith('confirm-') and
+                        status != 'ok' and type(result) is dict and
+                        type(result.get('case_digest')) is str and
+                        re.fullmatch(r'[0-9a-f]{64}', result['case_digest'])):
+                    consumed_confirms.add(result['case_digest'])
                 if status != 'ok':
                     reason = status
                     failed_lane = lane
@@ -224,6 +250,9 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
             if split == 'dev':
                 dev_digests.add(a['case_digest'])
             gains.append(b['elapsed_ns'] * 100 <= a['elapsed_ns'] * (100 - min_gain_pct))
+            if strategy == 'coverage' and split == 'dev' and not gains[-1]:
+                reason = 'insufficient_gain'
+                break
             if split == 'dev' and len(gains) == 3 and not all(gains):
                 reason = 'insufficient_gain'
                 break
@@ -247,6 +276,15 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
     end = now()
     report = dict(plan=plan, incumbent=incumbent, baseline=baseline, trials=trials,
                   stop=stop, elapsed_ns=end-start, events=events, clock_trace=trace)
+    if strategy == 'coverage':
+        report['coverage'] = {}
+        for axis in axes:
+            seen = {_wire(v) for v in attempted[axis]}
+            deferred = [dict(value=v, reason=stop) for v in space[axis]
+                        if _wire(v) != _wire(base[axis]) and _wire(v) not in seen]
+            report['coverage'][axis] = dict(fixed=len(space[axis]) == 1,
+                                             candidate_count=counts[axis],
+                                             attempted=attempted[axis], deferred=deferred)
     _wire(report)
     return report
 

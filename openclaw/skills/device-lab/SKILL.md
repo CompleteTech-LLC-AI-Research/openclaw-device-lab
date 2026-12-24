@@ -1,6 +1,6 @@
 ---
 name: device-lab
-description: Detect hardware and choose CPU or GPU backends. Plan, baseline, tune and replay bounded inference in disposable Linux workers. Compare engines, precision, context, memory, scheduling and optional CUDA or ROCm kernels.
+description: Detect hardware and choose CPU or GPU backends. Plan, baseline, tune and replay bounded inference in disposable Linux workers. Compare engines, precision, context, memory, scheduling, CUDA or ROCm kernels and separately enrolled Linux controls.
 ---
 
 # CompleteTech LLC · OpenClaw Device Lab
@@ -47,7 +47,11 @@ For integer workloads, `--axes engine --trials 6 --backend auto` compares author
 
 Read each verified trial's `pairs` for matched times in nanoseconds, peak RSS in bytes, case counts and time saved in basis points. A value of 500 means 5% less occupied time. A negative number means a slowdown. Failed or unmatched pairs earn no speed claim.
 
-Each proposal changes one incumbent field. Three matched development pairs use order AB, BA, AB with seeds 17, 29 and 43. A fresh confirmation pair uses BA. Every arm must be correct. A candidate must reduce occupied time by `--gain-pct` (default 5%) in **every** pair. Ties preserve the incumbent. This conservative screen is a local recommendation, with no statistical significance or deployment claim. A promotion changes the next comparison in memory only. No service, boot entry, kernel module or host setting is changed.
+Each proposal changes one incumbent field. The search rotates between eligible fields and avoids previously measured configurations. It can combine improvements by starting from each confirmed winner. Inspect `coverage` for fixed axes, candidate counts, attempted settings and alternatives deferred when a limit was reached. A failed attempt still counts. Check the matching trial before treating an attempt as a measurement.
+
+Three matched development pairs use order AB, BA, AB with seeds 17, 29 and 43. A fresh confirmation pair uses BA. Every arm must be correct. A candidate must reduce occupied time by `--gain-pct` (default 5%) in **every** pair. A missed threshold ends the candidate early. Ties preserve the incumbent. This conservative screen gives a local recommendation without a statistical significance or deployment claim. A promotion changes the next comparison in memory only.
+
+The default run changes disposable workers only. If the operator explicitly requests system-wide trials on an enrolled, dedicated host, follow [Linux controller and recovery](HOST.md). The optional `--host-controls` path measures temporary, individually restored settings. A request to speed up inference alone does not authorize it. Never run an agent, model or skill as root or install the controller through this skill.
 
 Keep the JSONL stream intact. Each record links to its predecessor. Save the last digest independently and pass it to `verify --tip DIGEST` when available. Replay recomputes the decisions without running inference. It checks consistency, not who made a record. The baseline rate is an exact [numerator, denominator] ratio of correct cases per occupied minute. Trial samples retain elapsed nanoseconds, peak RSS bytes, quality and restoration. Campaign elapsed time includes coordination.
 
