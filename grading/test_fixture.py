@@ -57,13 +57,19 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(b['variant_accuracy']['perturbed']['accuracy'], [5, 8])
 
     def test_real_p15_fixture_replay_and_proof_bindings(self):
+        from collections import defaultdict
+
         report = json.loads(exercise(self.journal))
         journal = Journal(self.base, 'fixture')
         journal.verify(expected_tip=self.journal.verify())
         projection = json.loads(journal.project())
         self.assertEqual(projection['confirmed_frontier'], [])
         self.assertEqual(len(projection['history']), 2)
-        self.assertFalse(self.events('confirmation'))
+        # All remaining lookups refer to one completed, unchanged journal.
+        by_kind = defaultdict(list)
+        for record in self.journal.records():
+            by_kind[record['event']['kind']].append(record)
+        self.assertFalse(by_kind['confirmation'])
         for i, lane in enumerate(LANES):
             view = projection['history'][i]
             self.assertEqual((view['stage'], view['next_decision'], view['origin']),
@@ -71,16 +77,16 @@ class FixtureTests(unittest.TestCase):
             self.assertFalse(view['eligible'] or view['missing_raw'])
             for field in ('vu_per_min_ratio', 'verified_positive', 'negative_failures', 'occupied_ns'):
                 self.assertEqual(view[field], report[lane][field])
-            before = self.events('before')[i]
+            before = by_kind['before'][i]
             self.assertIsNone(before['event']['data']['release_id'])
             self.assertEqual(before['event']['data']['lane'], lane)
-            grade = self.events('grade')[i]['event']
-            producers = {self.events(k)[i]['event']['producer']
+            grade = by_kind['grade'][i]['event']
+            producers = {by_kind[k][i]['event']['producer']
                          for k in ('before', 'authority', 'action', 'after', 'restoration', 'grade')}
             self.assertEqual(len(producers), 6)
             proof = self.evidence(grade['data']['proof'])
             self.assertEqual(proof['intent'], before['digest'])
-            self.assertEqual(proof['after'], self.events('after')[i]['digest'])
+            self.assertEqual(proof['after'], by_kind['after'][i]['digest'])
             self.assertEqual(proof['restoration'], grade['cause'])
             self.assertEqual(proof['rubric'], before['event']['data']['inputs']['rubric'])
             self.assertEqual(proof['result'], report[lane])

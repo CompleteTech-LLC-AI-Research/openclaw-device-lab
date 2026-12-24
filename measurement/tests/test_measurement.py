@@ -298,8 +298,9 @@ class ProjectionTests(Synthetic):
         result = f.result()
         result['result']['observed'] = treatment(1)
         f.complete(result=result)
-        self.assertEqual(f.view(f.review())['confirmed_frontier'], [1])
-        self.assertEqual(sum(row['eligible'] for row in f.view(f.review())['history']), 1)
+        view = f.view(f.review())
+        self.assertEqual(view['confirmed_frontier'], [1])
+        self.assertEqual(sum(row['eligible'] for row in view['history']), 1)
 
     def test_missing_raw_evidence_is_not_a_zero(self):
         f = self.new('live')
