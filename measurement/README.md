@@ -182,3 +182,54 @@ cleanup. The live-format positive control uses synthetic bytes and a mock trust
 snapshot, not a real grant, observation or confirmation. Foreground `-I -B` children
 exercise cold rebuilds and abrupt process exits. Fault injection tests filesystem
 protocol behavior, not real storage power loss, controller restart or device safety.
+
+## Offline inference comparison
+
+`measurement.inference.verify(packet, *, pins=None)` returns a verdict; malformed input
+raises `measurement.Invalid`. The CLI reads **one UTF-8 JSON packet on stdin** and writes
+one JSON line: exit 0 for a decision (including `hold`), 2 for an input/usage error.
+No extra fields, duplicate keys, floats or packets larger than 512 KiB. From the source
+root, this reproducible **dry-run fixture only** needs no installation or worker:
+
+```sh
+python3.13 -BEs -c 'import json; from measurement.tests.test_inference import fixture; print(json.dumps(fixture()))' | python3.13 -BEs -m measurement.inference
+```
+
+Expected: `prefer_candidate`, `fixture_only`, no action or confirmation. The first
+command prints the entire example input. Its times and known answers are invented.
+
+**Wire format** (`lab/inference-pair/1.0.0`): `realm` is `fixture` or `live`; `_sha256`
+values are lowercase SHA-256. Object links use `measurement.digest` (canonical JSON,
+no LF); external capture links name immutable private evidence, not paths to open.
+
+- `contract` seals common experiment context (release/build, plan/lane, controller
+  and group), workload, model revision, rubric, seed, units, ordered input and expected
+  answer commitments, positive/negative case kinds and latency/occupancy/memory/batch
+  limits. This adapter uses exact answer commitments, not a caller's quality score.
+- `capability` binds the machine, environment, contract and origin. Each unique
+  `(backend,batch)` profile names the target, runtime, immutable probe capture and
+  answer readback for the contract's **first positive case**. A matching readback is
+  required at that exact setting. The adapter understands CPU, CUDA, ROCm, Metal and
+  Vulkan identifiers; none is support by name. If the requested profile is unknown,
+  missing or incompatible, only an independently evidenced CPU profile at the same
+  batch can substitute. The candidate must actually have used the selected profile.
+- `baseline` and `candidate.run` bind the same contract and complete capability snapshot.
+  `candidate` also seals the original baseline and names the requested backend and batch.
+  Each completed result names a distinct capture and observed profile. Its serial samples
+  must cover *all* inputs in order. Negative controls consume time but earn no useful units.
+  Denial/no-run is `unknown` with a null result, never zero cost. Incomplete runs cannot win.
+- The verifier regrades both arms, enforces worst-case latency, occupied time and peak
+  bytes, and uses the exact grading rate: verified positive units per **occupied** minute.
+  `time_error_ns` is a nonnegative absolute bound on each reported latency and total
+  occupancy. A candidate's lower rate must beat the baseline's upper rate. A wrong answer
+  or failed limit rejects the candidate; a tie, loss or unresolved gain keeps the incumbent.
+
+**Trust and scope:** fixture comparisons are always simulations. A live-format local
+completion (`measured_here`) or imported report (`measured_elsewhere`) needs a fresh,
+independently authenticated host `MeasurementPins(origin, baseline_sha256, pair_sha256)`.
+The host seals the incumbent *before* the candidate, verifies the private capture and
+oracle semantics, device/adapter identity, scope, origin and revocation, then pins the
+exact pair. Computing pins from an incoming packet does **not** verify provenance. The
+CLI accepts no trust file or embedded approvals: absent independent pins, live claims
+are held. Estimates, source checks and unknowns are not benchmarks. No verdict confirms
+a frontier point, proves restoration, grants a lease, runs a worker or changes a journal.

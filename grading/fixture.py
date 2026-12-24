@@ -39,7 +39,7 @@ def _rubric():
     for package, origin, files in (
             ('grading', __file__, ('__init__.py', 'demo.py', 'fixture.py', 'metrics.py', 'oracles.py')),
             ('measurement', measurement.__file__,
-             ('__init__.py', 'journal.py', 'projection.py', 'replay.py', 'schema.py'))):
+             ('__init__.py', 'journal.py', 'projection.py', 'replay.py', 'schema.py', 'inference.py'))):
         for name in files:
             sources[f'{package}/{name}'] = _hash(Path(origin).with_name(name).read_bytes())
     return digest({'p15_schema': _SCHEMA, 'sources': sources})

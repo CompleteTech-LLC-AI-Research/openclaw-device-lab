@@ -33,6 +33,7 @@
 /measurement/*
 !/measurement/README.md
 !/measurement/__init__.py
+!/measurement/inference.py
 !/measurement/journal.py
 !/measurement/projection.py
 !/measurement/replay.py
@@ -42,4 +43,5 @@
 !/measurement/tests/__init__.py
 !/measurement/tests/support.py
 !/measurement/tests/test_durability.py
+!/measurement/tests/test_inference.py
 !/measurement/tests/test_measurement.py
