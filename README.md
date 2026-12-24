@@ -33,7 +33,11 @@ You can try the CLI directly from the extracted source on Linux with Python
 3.11 or later. Run as an unprivileged user. The example uses the generated
 classifier and a private disposable directory. It plans one trial, measures a
 baseline and verifies the evidence. It downloads nothing and stops before tuning.
-For an installed skill, set `TUNE` to its absolute `scripts/tune.py` path instead.
+
+**Using an installed skill from another directory?** Replace the `TUNE=...`
+line **inside the block** with the absolute path to your trusted installation,
+for example `TUNE="/opt/OpenClaw Skills/device-lab/scripts/tune.py"`.
+Setting the variable before running the block has no effect.
 
 ```sh
 (
