@@ -4,10 +4,12 @@ Call apply_controls only in a new worker: nice and hard resource limits need not
 be reversible in the calling process. No setting here changes the host policy.
 """
 import ctypes
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import resource
+import re
 import selectors
 import signal
 import subprocess
@@ -19,6 +21,102 @@ _MAX_INPUT = 1048576
 _MAX_OUTPUT = 1048576
 _guarded_pid = None
 _KEYS = frozenset(('affinity', 'scheduler', 'nice_delta', 'address_mib'))
+
+
+
+_MASK_NAMES = ('CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES',
+               'ROCR_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL')
+_UUID = re.compile(r'GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z')
+
+
+def visibility_digest():
+    """Commit to the enclosing mask values and whether each is present."""
+    masks = {name: os.environ.get(name) for name in _MASK_NAMES}
+    return sha256(json.dumps(masks, sort_keys=True, ensure_ascii=True,
+                             separators=(',', ':')).encode('ascii')).hexdigest()
+
+
+def _parse_mask(value, *, uuids=False):
+    if value in ('', '-1'):
+        return []
+    items = value.split(',')
+    if len(items) > 256:
+        raise ValueError('unsupported_visibility')
+    canonical = []
+    for item in items:
+        if item.isascii() and item.isdecimal() and len(item) <= 10 and int(item) <= 2147483647:
+            normalized = str(int(item))
+            if item != normalized:
+                raise ValueError('unsupported_visibility')
+        elif uuids and _UUID.fullmatch(item):
+            normalized = item.lower()
+        else:
+            raise ValueError('unsupported_visibility')
+        if normalized in canonical:
+            raise ValueError('unsupported_visibility')
+        canonical.append(normalized)
+    return items
+
+
+def _visibility(payload, source):
+    """Return child masks, or reject a mask whose semantics cannot be preserved."""
+    if type(payload) is not dict:
+        raise ValueError('unsupported_visibility')
+    backend = payload.get('backend', 'cpu')
+    index = payload.get('device_index')
+    if backend not in ('cpu', 'cuda', 'rocm') or (index is not None and
+            (type(index) is not int or not 0 <= index <= 63)):
+        raise ValueError('unsupported_visibility')
+    if backend == 'cpu':
+        if index is not None:
+            raise ValueError('unsupported_visibility')
+        return {'CUDA_VISIBLE_DEVICES': '-1', 'HIP_VISIBLE_DEVICES': '-1',
+                'ROCR_VISIBLE_DEVICES': '', 'GPU_DEVICE_ORDINAL': ''}
+    if backend == 'cuda':
+        result = {'HIP_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '', 'GPU_DEVICE_ORDINAL': ''}
+        name = 'CUDA_VISIBLE_DEVICES'
+        if name in source:
+            items = _parse_mask(source[name], uuids=True)
+            if index is not None:
+                if index >= len(items):
+                    raise ValueError('unsupported_visibility')
+                result[name] = items[index]
+            else:
+                result[name] = source[name]
+        elif index is not None:
+            result[name] = str(index)
+        return result
+    result = {}
+    # Some HIP runtimes interpret CUDA_VISIBLE_DEVICES as a fallback alias.
+    # Preserve it only when an explicit HIP mask disambiguates that behavior.
+    if 'CUDA_VISIBLE_DEVICES' in source:
+        if 'HIP_VISIBLE_DEVICES' not in source:
+            raise ValueError('unsupported_visibility')
+        _parse_mask(source['CUDA_VISIBLE_DEVICES'], uuids=True)
+        result['CUDA_VISIBLE_DEVICES'] = source['CUDA_VISIBLE_DEVICES']
+    hip, rocr, ordinal = ('HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL')
+    # HIP and GPU_DEVICE_ORDINAL are overlapping filters; ROCr and HIP are
+    # a defined two-stage map. Other combinations cannot be safely resolved.
+    if ordinal in source and (hip in source or rocr in source):
+        raise ValueError('unsupported_visibility')
+    lists = {name: _parse_mask(source[name], uuids=(name == rocr))
+             for name in (hip, rocr, ordinal) if name in source}
+    if hip in lists and rocr in lists:
+        if any(int(i) >= len(lists[rocr]) for i in lists[hip]):
+            raise ValueError('unsupported_visibility')
+        selected = hip
+    else:
+        selected = next((name for name in (hip, rocr, ordinal) if name in lists), None)
+    for name in lists:
+        result[name] = source[name]
+    if index is not None:
+        if selected is None:
+            result[rocr] = str(index)
+        else:
+            if index >= len(lists[selected]):
+                raise ValueError('unsupported_visibility')
+            result[selected] = lists[selected][index]
+    return result
 
 
 def guard_parent():
@@ -129,6 +227,11 @@ def run_worker(payload, timeout_s):
     group_clean = False
     scratch = None
     try:
+        masks = _visibility(payload, os.environ)
+    except ValueError:
+        return {'error': 'unsupported_visibility', 'restored': None, 'started': False,
+                'elapsed_ns': time.monotonic_ns() - start}
+    try:
         if (type(timeout_s) not in (int, float) or not 0 < timeout_s <= 300):
             raise ValueError('invalid_timeout')
         raw = json.dumps(payload, allow_nan=False, separators=(',', ':')).encode('utf-8')
@@ -141,14 +244,7 @@ def run_worker(payload, timeout_s):
                'HOME': scratch.name, 'XDG_CACHE_HOME': scratch.name,
                'CUPY_CACHE_DIR': scratch.name, 'PYTHONDONTWRITEBYTECODE': '1',
                'DEVICE_LAB_PARENT': str(os.getpid())}
-        # Never broaden an existing GPU mask or initialize CUDA for CPU arms.
-        gpu = (payload.get('cuda') is True and
-               payload.get('config', {}).get('engine') in ('cuda-64', 'cuda-128'))
-        if not gpu:
-            env['CUDA_VISIBLE_DEVICES'] = '-1'
-        elif 'CUDA_VISIBLE_DEVICES' in os.environ:
-            env['CUDA_VISIBLE_DEVICES'] = os.environ['CUDA_VISIBLE_DEVICES']
-        env['HIP_VISIBLE_DEVICES'] = '-1'
+        env.update(masks)
         env['TMPDIR'] = scratch.name
         proc = subprocess.Popen([sys.executable, '-I', '-B', str(script)], cwd=scratch.name,
                                 env=env,

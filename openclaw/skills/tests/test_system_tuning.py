@@ -106,6 +106,73 @@ print(json.dumps({'received':len(payload['v']), 'private':os.getcwd()==os.enviro
         with self.assertRaises(ProcessLookupError):
             os.killpg(created[0].pid, 0)
 
+    def test_visibility_masks_and_relative_selection(self):
+        c = tuning._visibility
+        self.assertEqual(c({'backend': 'cpu'}, {'CUDA_VISIBLE_DEVICES': 'bad'}), {
+            'CUDA_VISIBLE_DEVICES': '-1', 'HIP_VISIBLE_DEVICES': '-1',
+            'ROCR_VISIBLE_DEVICES': '', 'GPU_DEVICE_ORDINAL': ''})
+        self.assertEqual(c({'backend': 'cuda', 'device_index': 1},
+                           {'CUDA_VISIBLE_DEVICES': '7,3'})['CUDA_VISIBLE_DEVICES'], '3')
+        self.assertEqual(c({'backend': 'cuda'},
+                           {'CUDA_VISIBLE_DEVICES': ''})['CUDA_VISIBLE_DEVICES'], '')
+        self.assertEqual(c({'backend': 'cuda', 'device_index': 2}, {})['CUDA_VISIBLE_DEVICES'], '2')
+        result = c({'backend': 'rocm', 'device_index': 0},
+                   {'ROCR_VISIBLE_DEVICES': '4,7', 'HIP_VISIBLE_DEVICES': '1,0'})
+        self.assertEqual(result['ROCR_VISIBLE_DEVICES'], '4,7')
+        self.assertEqual(result['HIP_VISIBLE_DEVICES'], '1')
+        self.assertEqual(c({'backend': 'rocm', 'device_index': 1},
+                           {'GPU_DEVICE_ORDINAL': '9,5'})['GPU_DEVICE_ORDINAL'], '5')
+        self.assertEqual(c({'backend': 'rocm', 'device_index': 4}, {})['ROCR_VISIBLE_DEVICES'], '4')
+        self.assertNotIn('CUDA_VISIBLE_DEVICES', c({'backend': 'rocm'}, {}))
+        result = c({'backend': 'rocm'}, {'CUDA_VISIBLE_DEVICES': '7,5', 'HIP_VISIBLE_DEVICES': '1,0'})
+        self.assertEqual(result['CUDA_VISIBLE_DEVICES'], '7,5')
+        self.assertEqual(result['HIP_VISIBLE_DEVICES'], '1,0')
+
+    def test_visibility_refuses_ambiguous_or_invalid_before_spawn(self):
+        bad = [({'backend': 'cuda', 'device_index': 2}, {'CUDA_VISIBLE_DEVICES': '7,3'}),
+               ({'backend': 'cuda'}, {'CUDA_VISIBLE_DEVICES': '0,0'}),
+               ({'backend': 'cuda'}, {'CUDA_VISIBLE_DEVICES': '0, 1'}),
+               ({'backend': 'cuda'}, {'CUDA_VISIBLE_DEVICES': 'MIG-something'}),
+               ({'backend': 'cuda', 'device_index': True}, {}),
+               ({'backend': 'cpu', 'device_index': 0}, {}),
+               ({'backend': 'unknown'}, {}),
+               ({'backend': 'rocm'}, {'CUDA_VISIBLE_DEVICES': '1,0'}),
+               ({'backend': 'rocm'}, {'CUDA_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '0'}),
+               ({'backend': 'rocm'}, {'HIP_VISIBLE_DEVICES': '0', 'GPU_DEVICE_ORDINAL': '0'}),
+               ({'backend': 'rocm'}, {'ROCR_VISIBLE_DEVICES': '0', 'GPU_DEVICE_ORDINAL': '0'}),
+               ({'backend': 'rocm'}, {'ROCR_VISIBLE_DEVICES': '2', 'HIP_VISIBLE_DEVICES': '1'}),
+               ({'backend': 'rocm'}, {'HIP_VISIBLE_DEVICES': '0,0'}),
+               ({'backend': 'rocm', 'device_index': 0}, {'ROCR_VISIBLE_DEVICES': ''})]
+        for payload, source in bad:
+            with self.subTest(payload=payload, source=source):
+                with patch.dict(os.environ, source, clear=True), \
+                     patch.object(tuning.subprocess, 'Popen', side_effect=AssertionError('spawned')):
+                    result = tuning.run_worker(payload, 1)
+                self.assertEqual(result['error'], 'unsupported_visibility')
+                self.assertIsNone(result['restored'])
+                self.assertFalse(result['started'])
+
+    def test_visibility_digest_binds_presence_and_order_without_plaintext(self):
+        with patch.dict(os.environ, {}, clear=True):
+            absent = tuning.visibility_digest()
+        with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': ''}, clear=True):
+            empty = tuning.visibility_digest()
+        with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '4,7'}, clear=True):
+            a = tuning.visibility_digest()
+        with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': '7,4'}, clear=True):
+            b = tuning.visibility_digest()
+        self.assertEqual(len({absent, empty, a, b}), 4)
+        self.assertEqual(len(a), 64)
+        self.assertNotIn('4,7', a)
+
+    def test_worker_receives_narrowed_masks(self):
+        code = "import os,json;print(json.dumps({n:os.environ.get(n) for n in ('CUDA_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES','GPU_DEVICE_ORDINAL')}))"
+        with patch.dict(os.environ, {'ROCR_VISIBLE_DEVICES':'4,7', 'HIP_VISIBLE_DEVICES':'1,0'}, clear=True):
+            r = self.invoke_fake(code, payload={'backend': 'rocm', 'device_index': 1})
+        self.assertTrue(r['restored'], r)
+        self.assertEqual((r['CUDA_VISIBLE_DEVICES'], r['ROCR_VISIBLE_DEVICES'], r['HIP_VISIBLE_DEVICES']), (None, '4,7', '0'))
+        self.assertIsNone(r['GPU_DEVICE_ORDINAL'])
+
     def test_output_cap(self):
         r = self.invoke_fake("print('x' * 2000000)")
         self.assertTrue(r['restored'], r)

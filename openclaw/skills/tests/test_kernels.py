@@ -117,16 +117,17 @@ class FakeCuPy:
         def tolist(self):
             return self.data
 
-    def __init__(self, *, low_after_sync=False, fail_at=None):
+    def __init__(self, *, low_after_sync=False, fail_at=None, hip=False, arch=b'gfx90a:sramecc+:xnack-'):
         self.events = []
         self.launch = None
         self.low_after_sync = low_after_sync
         self.fail_at = fail_at
         self.synced = False
         self.int32 = self.Int32
-        runtime = SimpleNamespace(getDeviceCount=lambda: 1, getDevice=lambda: 0,
-                                  getDeviceProperties=lambda device: {'major': 8},
-                                  memGetInfo=self.memory_info)
+        runtime = SimpleNamespace(is_hip=hip, getDeviceCount=lambda: 1, getDevice=lambda: 0,
+                                  getDeviceProperties=lambda device: {'major': 8, 'minor': 0,
+                                                                         'name': b'Fake GPU', 'gcnArchName': arch},
+                                  runtimeGetVersion=lambda: 12000, memGetInfo=self.memory_info)
         self.cuda = SimpleNamespace(runtime=runtime, MemoryPool=self.pool,
                                     using_allocator=self.using_allocator,
                                     get_current_stream=lambda: SimpleNamespace(synchronize=self.synchronize))
@@ -225,6 +226,105 @@ class CuPyAdapterTests(unittest.TestCase):
                 with self.assertRaisesRegex(kernels.KernelError, '^cuda_execution_failed$'):
                     kernels.score([[1]], [[1]], 'cuda-64')
             self.assertEqual(fake.events[-2:], ['exit_allocator', 'free_pool'])
+
+
+class BackendProbeTests(unittest.TestCase):
+    def test_probe_is_stable_and_never_dispatches(self):
+        for name, hip in [('cuda', False), ('rocm', True)]:
+            fake = FakeCuPy(hip=hip)
+            with self.subTest(backend=name), patch.dict(sys.modules, {'cupy': fake}):
+                a = kernels.probe(name, 16)
+                b = kernels.probe(name, 16)
+            self.assertEqual(a, b)
+            self.assertEqual(set(a), {'backend', 'device_key', 'free_bytes', 'total_bytes', 'reserve_bytes'})
+            self.assertEqual(a['backend'], name)
+            self.assertRegex(a['device_key'], '^[0-9a-f]{64}$')
+            self.assertEqual(fake.events, ['memory', 'memory'])
+            json.dumps(a, allow_nan=False)
+
+    def test_rocm_launch_and_backend_confusion_denied(self):
+        for variant, block in [('rocm-64', 64), ('rocm-128', 128)]:
+            fake = FakeCuPy(hip=True)
+            with self.subTest(variant=variant), patch.dict(sys.modules, {'cupy': fake}):
+                result, info = kernels.score([[1, -1]], [[3, 2]], variant)
+            self.assertEqual(result, [[1]])
+            self.assertEqual((info['backend'], info['block_size']), ('rocm', block))
+            self.assertEqual(fake.launch[1], (block,))
+            self.assertLess(fake.events.index('launch'), fake.events.index('sync'))
+        for requested, hip in [('cuda', True), ('rocm', False)]:
+            fake = FakeCuPy(hip=hip)
+            with self.subTest(requested=requested), patch.dict(sys.modules, {'cupy': fake}):
+                with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                    kernels.probe(requested)
+                with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                    kernels.score([[1]], [[1]], requested + '-64')
+            self.assertEqual(fake.events, [])
+        b = Fake()
+        with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+            kernels.score([[1]], [[1]], 'rocm-64', backend=b)
+        self.assertEqual(b.calls, [])
+        b.name = 'rocm'
+        self.assertEqual(kernels.score([[1]], [[1]], 'rocm-64', backend=b)[1]['backend'], 'rocm')
+
+    def test_arch_device_runtime_and_memory_refusals(self):
+        for arch in (b'gfx', b'gfx90z', b'notgfx90a', b'', b'gfx90a' + b'x' * 130):
+            fake = FakeCuPy(hip=True, arch=arch)
+            with self.subTest(arch=arch), patch.dict(sys.modules, {'cupy': fake}):
+                with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                    kernels.probe('rocm')
+                self.assertEqual(fake.events, [])
+        for update in ({'getDeviceCount': lambda: 2}, {'getDevice': lambda: 1},
+                       {'is_hip': 0}, {'runtimeGetVersion': lambda: 0}):
+            fake = FakeCuPy()
+            for key, value in update.items(): setattr(fake.cuda.runtime, key, value)
+            with self.subTest(update=update), patch.dict(sys.modules, {'cupy': fake}):
+                with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                    kernels.probe('cuda')
+                self.assertEqual(fake.events, [])
+        fake = FakeCuPy()
+        fake.cuda.runtime.memGetInfo = lambda: (kernels.RESERVE_BYTES + 11, 2 * kernels.RESERVE_BYTES)
+        with patch.dict(sys.modules, {'cupy': fake}):
+            self.assertEqual(kernels.probe('cuda', 11)['free_bytes'], kernels.RESERVE_BYTES + 11)
+            with self.assertRaisesRegex(kernels.KernelError, '^insufficient_memory$'):
+                kernels.probe('cuda', 12)
+        for workspace in (-1, True, 2**63, '1'):
+            with self.assertRaisesRegex(kernels.KernelError, '^invalid_workspace$'):
+                kernels.probe('cuda', workspace)
+        with self.assertRaisesRegex(kernels.KernelError, '^unsupported_backend$'):
+            kernels.probe('cpu')
+
+    def test_recognized_architecture_names_and_future_cuda(self):
+        for arch in (b'gfx90a', b'gfx942', b'gfx1030', b'gfx1100', b'gfx1200'):
+            fake = FakeCuPy(hip=True, arch=arch)
+            with self.subTest(arch=arch), patch.dict(sys.modules, {'cupy': fake}):
+                self.assertEqual(kernels.probe('rocm')['backend'], 'rocm')
+                self.assertEqual(kernels.score([[1]], [[2]], 'rocm-64')[0], [[2]])
+        fake = FakeCuPy()
+        fake.cuda.runtime.getDeviceProperties = lambda _: {'major': 20, 'minor': 0, 'name': b'Future GPU'}
+        with patch.dict(sys.modules, {'cupy': fake}):
+            self.assertEqual(kernels.probe('cuda')['backend'], 'cuda')
+
+    def test_wrong_runtime_refused_before_device_enumeration(self):
+        for requested, hip in [('cuda', True), ('rocm', False)]:
+            fake = FakeCuPy(hip=hip)
+            def forbidden():
+                self.fail('incompatible runtime enumerated devices')
+            fake.cuda.runtime.getDeviceCount = forbidden
+            with self.subTest(requested=requested), patch.dict(sys.modules, {'cupy': fake}):
+                with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                    kernels.probe(requested)
+                with self.assertRaisesRegex(kernels.KernelError, '^unverified_device$'):
+                    kernels.score([[1]], [[1]], requested + '-64')
+
+    def test_fingerprint_changes_for_backend_or_model_without_exposing_metadata(self):
+        a, b = FakeCuPy(), FakeCuPy(hip=True)
+        with patch.dict(sys.modules, {'cupy': a}): cuda = kernels.probe('cuda')
+        with patch.dict(sys.modules, {'cupy': b}): rocm = kernels.probe('rocm')
+        self.assertNotEqual(cuda['device_key'], rocm['device_key'])
+        self.assertNotIn('Fake GPU', json.dumps(cuda))
+        a.cuda.runtime.getDeviceProperties = lambda device: {'major': 8, 'minor': 0, 'name': b'Other GPU'}
+        with patch.dict(sys.modules, {'cupy': a}): changed = kernels.probe('cuda')
+        self.assertNotEqual(cuda['device_key'], changed['device_key'])
 
 
 if __name__ == '__main__':

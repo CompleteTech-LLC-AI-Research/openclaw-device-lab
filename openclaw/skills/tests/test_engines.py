@@ -1,5 +1,7 @@
 """Offline adapter contract tests; no model, device, or network access."""
 import copy
+import json
+import os
 from hashlib import sha256
 from pathlib import Path
 import sys
@@ -136,6 +138,73 @@ class ContractTests(unittest.TestCase):
             predict = engines._open('onnxruntime', b'model', 'optimized')
             with self.assertRaisesRegex(engines.EngineError, '^provider_drift$'):
                 predict([1, 2], [1, 1])
+
+    def test_cuda_dispatch_proof_and_refusals(self):
+        class Options:
+            def __init__(self):
+                self.entries = {}
+            def add_session_config_entry(self, key, value):
+                self.entries[key] = value
+            def get_session_config_entry(self, key):
+                return self.entries[key]
+        class Session:
+            events = None
+            provider = 'CUDAExecutionProvider'
+            last_dir = None
+            def __init__(self, raw, sess_options, providers):
+                self.options = sess_options
+                assert providers == [('CUDAExecutionProvider', {'device_id': 0})]
+                Session.last_dir = os.path.dirname(sess_options.profile_file_prefix)
+            def disable_fallback(self):
+                pass
+            def get_providers(self):
+                return [self.provider, 'CPUExecutionProvider']
+            def get_provider_options(self):
+                return {'CUDAExecutionProvider': {'device_id': '0'}}
+            def get_session_options(self):
+                return self.options
+            def get_inputs(self):
+                return [types.SimpleNamespace(name=n, type='tensor(int64)', shape=[1, None])
+                        for n in ('input_ids', 'attention_mask')]
+            def get_outputs(self):
+                return [object()]
+            def run(self, _, feed):
+                return [Logits([[0, 1]])]
+            def end_profiling(self):
+                path = self.options.profile_file_prefix + '.json'
+                with open(path, 'w') as f:
+                    json.dump(self.events, f)
+                return path
+        ort = types.SimpleNamespace(SessionOptions=Options, InferenceSession=Session,
+                                    get_available_providers=lambda: ['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        numpy = types.SimpleNamespace(asarray=lambda x, **_: x, int64=object())
+        m = manifest()
+        m['space']['engine'].append('onnxruntime-cuda')
+        cfg = {**m['baseline'], 'engine': 'onnxruntime-cuda'}
+        event = lambda provider: {'cat': 'Node', 'name': 'private_kernel_time', 'ts': 1, 'dur': 1, 'args': {'provider': provider}}
+        run = {'cat': 'Session', 'name': 'model_run', 'ts': 0, 'dur': 3}
+        with patch.dict(sys.modules, {'onnxruntime': ort, 'numpy': numpy}), patch.object(engines, '_artifact', return_value=b'model'):
+            for events, succeeds in [([event('CUDAExecutionProvider')], True),
+                                     ([event('CPUExecutionProvider')], False),
+                                     ([event('CUDAExecutionProvider'), event('CPUExecutionProvider')], False),
+                                     ([], False), ([{'cat': 'Node', 'name': 'x_kernel_time', 'args': {}}], False)]:
+                Session.events = [run, *events]
+                if succeeds:
+                    result = engines.measure(m, cfg, 'baseline', 1)
+                    self.assertEqual(result['details']['dispatch']['cuda_node_events'], 1)
+                    self.assertTrue(result['details']['dispatch']['dispatch_verified'])
+                    self.assertNotIn('private_kernel_time', json.dumps(result))
+                else:
+                    with self.assertRaisesRegex(engines.EngineError, '^dispatch_unverified$'):
+                        engines.measure(m, cfg, 'baseline', 1)
+                self.assertFalse(os.path.exists(Session.last_dir))
+            Session.provider = 'CPUExecutionProvider'
+            with self.assertRaisesRegex(engines.EngineError, '^provider_drift$'):
+                engines.measure(m, cfg, 'baseline', 1)
+            self.assertFalse(os.path.exists(Session.last_dir))
+        m['baseline']['engine'] = 'onnxruntime-cuda'
+        with self.assertRaisesRegex(engines.EngineError, '^gpu_baseline_forbidden$'):
+            engines.plan(m)
 
     def test_non_regular_and_inert_context_refused(self):
         import os

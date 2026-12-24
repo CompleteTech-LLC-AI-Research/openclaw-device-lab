@@ -1,8 +1,11 @@
-"""Opt-in exact integer matrix scoring on one CUDA device.
+"""Opt-in exact integer matrix scoring on one CUDA or ROCm device.
 
 This module does not discover or initialize a GPU until score() is called
 without an injected backend. An injected backend supports offline testing.
 """
+from hashlib import sha256
+import json
+import re
 import time
 
 RESERVE_BYTES = 768 * 1024 * 1024
@@ -62,23 +65,58 @@ extern "C" __global__ void exact_scores(const int *weights, const int *inputs,
 '''
 
 
+def _bounded_name(value):
+    if type(value) is bytes:
+        value = value.split(b'\0', 1)[0].decode('ascii')
+    if type(value) is not str or not 1 <= len(value) <= 128 or not value.isascii():
+        _fail('unverified_device')
+    return value
+
+
 class _CuPyBackend:
-    """Lazy, explicit CUDA adapter. No fallback and no device selection changes."""
-    def __init__(self):
+    """Lazy CUDA/HIP adapter. No fallback and no device selection changes."""
+    def __init__(self, name='cuda'):
+        if name not in ('cuda', 'rocm'):
+            _fail('unsupported_backend')
         try:
             import cupy as cp
             self.cp = cp
-            self.visible_devices = cp.cuda.runtime.getDeviceCount()
-            properties = cp.cuda.runtime.getDeviceProperties(0) if self.visible_devices == 1 else {}
-            major = properties.get('major')
-            self.verified = (self.visible_devices == 1 and cp.cuda.runtime.getDevice() == 0
-                             and type(major) is int and major >= 3)
-            self.name = 'cuda'
+            runtime = cp.cuda.runtime
+            hip = runtime.is_hip
+            if type(hip) is not bool or hip != (name == 'rocm'):
+                _fail('unverified_device')
+            self.visible_devices = runtime.getDeviceCount()
+            if (type(self.visible_devices) is not int or self.visible_devices != 1
+                    or runtime.getDevice() != 0):
+                _fail('unverified_device')
+            properties = runtime.getDeviceProperties(0)
+            if type(properties) is not dict:
+                _fail('unverified_device')
+            version = runtime.runtimeGetVersion()
+            model = _bounded_name(properties.get('name'))
+            if type(version) is not int or not 1 <= version <= 999999:
+                _fail('unverified_device')
+            if name == 'cuda':
+                major, minor = properties.get('major'), properties.get('minor')
+                if (type(major) is not int or major < 3
+                        or type(minor) is not int or minor < 0):
+                    _fail('unverified_device')
+                arch = str(major) + '.' + str(minor)
+            else:
+                arch = _bounded_name(properties.get('gcnArchName')).split(':', 1)[0]
+                if re.fullmatch(r'gfx[0-9a-f]{3,5}', arch) is None:
+                    _fail('unverified_device')
+            attrs = {'backend': name, 'architecture': arch, 'model': model, 'runtime': version}
+            self.device_key = sha256(json.dumps(attrs, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
+            self.verified = True
+            self.name = name
+        except KernelError:
+            raise
         except Exception:
-            _fail('cuda_unavailable')
+            _fail('backend_unavailable')
 
     def memory_info(self):
-        return tuple(int(n) for n in self.cp.cuda.runtime.memGetInfo())
+        return tuple(self.cp.cuda.runtime.memGetInfo())
 
     def execute(self, weights, inputs, block_size, workspace):
         cp = self.cp
@@ -107,13 +145,30 @@ class _CuPyBackend:
             pool.free_all_blocks()
 
 
+def probe(backend, workspace_bytes=0):
+    """Preflight one explicit backend; device_key fingerprints attributes, not identity."""
+    if type(backend) is not str or backend not in ('cuda', 'rocm'):
+        _fail('unsupported_backend')
+    if type(workspace_bytes) is not int or not 0 <= workspace_bytes <= 2**63 - 1:
+        _fail('invalid_workspace')
+    try:
+        adapter = _CuPyBackend(backend)
+        free, total = _memory(adapter, workspace_bytes)
+        return {'backend': backend, 'device_key': adapter.device_key, 'free_bytes': free,
+                'total_bytes': total, 'reserve_bytes': RESERVE_BYTES}
+    except KernelError:
+        raise
+    except Exception:
+        _fail('backend_unavailable')
+
+
 def score(weights, inputs, variant, *, backend=None):
     """Return exact signed-int32 input × weight-transpose scores and JSON details.
 
     Only nonempty rectangular matrices are admitted. KernelError signals refusal
     or failure; no fallback, partial matrix, or timing claim is returned.
     """
-    if variant not in ('cuda-64', 'cuda-128'):
+    if variant not in ('cuda-64', 'cuda-128', 'rocm-64', 'rocm-128'):
         _fail('unsupported_variant')
     features = _matrix(weights)
     if _matrix(inputs) != features:
@@ -134,12 +189,13 @@ def score(weights, inputs, variant, *, backend=None):
             result.append(value)
         expected.append(result)
     workspace = 4 * (rows * features + classes * features + rows * classes)
-    block = 64 if variant == 'cuda-64' else 128
+    name, width = variant.split('-')
+    block = int(width)
     try:
-        adapter = backend if backend is not None else _CuPyBackend()
+        adapter = backend if backend is not None else _CuPyBackend(name)
         if (getattr(adapter, 'verified', None) is not True
                 or type(getattr(adapter, 'visible_devices', None)) is not int
-                or adapter.visible_devices != 1 or getattr(adapter, 'name', None) != 'cuda'):
+                or adapter.visible_devices != 1 or getattr(adapter, 'name', None) != name):
             _fail('unverified_device')
         free, total = _memory(adapter, workspace)
         start = time.monotonic_ns()
@@ -156,7 +212,7 @@ def score(weights, inputs, variant, *, backend=None):
             if (type(got) is not list or len(got) != classes
                     or any(type(v) is not int for v in got) or got != wanted):
                 _fail('parity_failed')
-        return actual, {'backend': 'cuda', 'variant': variant, 'dispatches': 1,
+        return actual, {'backend': name, 'variant': variant, 'dispatches': 1,
                         'synchronized': True, 'block_size': block, 'elapsed_ns': elapsed,
                         'free_bytes_before': free, 'total_bytes': total,
                         'workspace_bytes': workspace, 'reserve_bytes': RESERVE_BYTES,
@@ -164,4 +220,4 @@ def score(weights, inputs, variant, *, backend=None):
     except KernelError:
         raise
     except Exception:
-        _fail('cuda_execution_failed')
+        _fail(name + '_execution_failed')
