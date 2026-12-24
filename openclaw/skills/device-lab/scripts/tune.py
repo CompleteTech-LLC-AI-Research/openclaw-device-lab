@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -91,6 +92,84 @@ def summary(report):
                 deployed=False)
 
 
+def validate_workload(header):
+    """Check visible profile commitments after verifying the search plan."""
+    workload = header['workload']
+    keys = {
+        'generated-classifier/1': {'engine', 'precision', 'context', 'memory', 'batch'},
+        profiles.LINEAR: {'engine', 'precision', 'context', 'memory', 'batch'},
+        'device-lab/onnx-classifier/1': {'engine', 'model', 'context', 'padding', 'memory'},
+        'device-lab/gguf/1': {'variant', 'n_ctx', 'n_batch', 'n_threads', 'use_mmap'},
+    }
+    require(type(workload) is str and workload in keys, 'invalid_workload')
+    plan = header['plan']
+    base, space = plan['base'], plan['space']
+    controls = {'affinity', 'scheduler', 'nice_delta', 'address_mib'}
+    require(set(base) - host_trials.AXES == keys[workload] | controls,
+            'workload_plan_mismatch')
+    # A strict backend pin can discard the CPU baseline and other options.
+    # Check the original list as well as the engines left after admission.
+    initial = header['route']['initial_engine']
+    options = header['route']['engine_options']
+    if 'engine' in base:
+        require(type(options) is list and initial in options and
+                all(type(e) is str for e in options) and set(space['engine']) <= set(options),
+                'workload_plan_mismatch')
+    else:
+        require(initial is None and options is None, 'workload_plan_mismatch')
+
+    pin, binding, runtimes = (header[k] for k in ('manifest_sha256', 'binding', 'runtimes'))
+    def is_hash(value):
+        return type(value) is str and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+    require(is_hash(binding) and type(runtimes) is dict and
+            all(type(k) is str and (v is None or type(v) is str) for k, v in runtimes.items()),
+            'invalid_commitment')
+    # Only previews may report missing confirmations. They have no outcome.
+    require(header['missing_confirmations'] == [], 'invalid_confirmations')
+    if workload == 'generated-classifier/1':
+        require(pin is None and binding == digest(None), 'workload_commitment_mismatch')
+    else:
+        require(is_hash(pin) and binding != digest(None), 'workload_commitment_mismatch')
+    if workload in ('generated-classifier/1', profiles.LINEAR):
+        require(runtimes == {}, 'runtime_mismatch')
+        allowed_base, allowed = profiles.plan(None, cuda=True, rocm=True)
+        for key in keys[workload]:
+            require(all(type(v) is type(allowed_base[key]) and v in allowed[key]
+                        for v in space[key]), 'invalid_workload_shape')
+        if workload == profiles.LINEAR:
+            allowed_base['context'] = 64
+            require(space['context'] == [64] and space['memory'] == ['stream'],
+                    'workload_plan_mismatch')
+        require(all(base[k] == allowed_base[k] for k in keys[workload] - {'engine'}) and
+                initial == 'dense' and set(options) <= set(allowed['engine']),
+                'workload_plan_mismatch')
+    elif workload == 'device-lab/gguf/1':
+        require(set(runtimes) == {'llama-cpp-python'}, 'runtime_mismatch')
+        variants = set(space['variant'])
+        require(all(type(v) is str and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', v)
+                    for v in variants), 'invalid_workload_shape')
+        for key in keys[workload]:
+            for value in space[key]:
+                require(profiles.gguf._config_value(key, value, variants),
+                        'invalid_workload_shape')
+        require(base['n_batch'] <= base['n_ctx'], 'invalid_workload_shape')
+    else:
+        allowed_runtime = {'numpy', 'onnx', 'onnxruntime', 'onnxruntime-gpu', 'openvino'}
+        require({'numpy', 'onnx'} <= set(runtimes) <= allowed_runtime, 'runtime_mismatch')
+        allowed = {'padding': {'context', 'bucket'}, 'memory': {'default', 'optimized'}}
+        for key, choices in allowed.items():
+            require(all(type(v) is str and v in choices for v in space[key]), 'invalid_workload_shape')
+        require(all(type(v) is str and re.fullmatch(r'[a-zA-Z0-9_-]{1,32}', v)
+                    for v in space['model']) and
+                all(type(v) is int and 1 <= v <= 8192 for v in space['context']),
+                'invalid_workload_shape')
+        engine_packages = {'onnxruntime': 'onnxruntime', 'onnxruntime-cuda': 'onnxruntime-gpu',
+                           'openvino': 'openvino'}
+        require(initial in ('onnxruntime', 'openvino') and
+                all(engine_packages.get(v) in runtimes for v in options), 'runtime_mismatch')
+
+
 def replay(stream, expected_tip):
     chain = Evidence()
     header = report = None
@@ -127,6 +206,7 @@ def replay(stream, expected_tip):
                   last_event=events[-1]['kind'] if events else None,
                   recommendation=None, deployed=False))
         return 3
+    require('events' not in report, 'duplicate_event_source')
     report['events'] = events
     require(canonical(report['plan']) == canonical(header['plan']) and
             search.verify_report(report), 'replay_failed')
@@ -137,6 +217,7 @@ def replay(stream, expected_tip):
     else:
         require(not probes, 'unexpected_probes')
     if header['schema'] == SCHEMA:
+        validate_workload(header)
         require(header['plan'].get('strategy') == 'coverage', 'strategy_mismatch')
         try:
             host_trials.verify(header, events, receipts)

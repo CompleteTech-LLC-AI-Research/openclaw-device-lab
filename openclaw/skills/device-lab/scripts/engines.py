@@ -3,6 +3,7 @@
 This module never downloads artifacts. The caller provides isolation, time and memory
 limits, manifest authentication, and evidence handling. Errors contain no private data.
 """
+from bisect import bisect_right
 import hashlib
 import json
 import math
@@ -101,6 +102,14 @@ def _artifact(spec):
         raise EngineError('artifact_unavailable') from None
 
 
+def _profile_interval(event):
+    start, duration = event.get('ts'), event.get('dur')
+    _need(type(start) in (int, float) and type(duration) in (int, float) and
+          math.isfinite(start) and math.isfinite(duration) and duration >= 0 and
+          math.isfinite(start + duration), 'dispatch_unverified')
+    return start, start + duration
+
+
 class _CudaPredictor:
     """Collect private ORT node execution evidence and dispose of it on every path."""
     def __init__(self, session, inputs, np, scratch):
@@ -142,9 +151,7 @@ class _CudaPredictor:
             for event in events:
                 _need(type(event) is dict, 'dispatch_unverified')
                 if event.get('cat') == 'Session' and event.get('name') == 'model_run':
-                    ts, duration = event.get('ts'), event.get('dur')
-                    _need(type(ts) in (int, float) and type(duration) in (int, float) and math.isfinite(ts) and math.isfinite(duration) and duration >= 0, 'dispatch_unverified')
-                    runs.append((ts, ts + duration))
+                    runs.append(_profile_interval(event))
                 if event.get('cat') != 'Node':
                     continue
                 name = event.get('name')
@@ -154,12 +161,22 @@ class _CudaPredictor:
                 _need(name.endswith('_kernel_time'), 'dispatch_unverified')
                 args = event.get('args')
                 _need(type(args) is dict and args.get('provider') == 'CUDAExecutionProvider', 'dispatch_unverified')
-                ts, duration = event.get('ts'), event.get('dur')
-                _need(type(ts) in (int, float) and type(duration) in (int, float) and math.isfinite(ts) and math.isfinite(duration) and duration >= 0, 'dispatch_unverified')
-                nodes.append((ts, ts + duration))
+                nodes.append(_profile_interval(event))
+            # Calls are sequential. A kernel must belong to exactly one run.
+            runs.sort()
             _need(self.runs > 0 and len(runs) == self.runs and
-                  all(any(start <= nstart and nend <= end for nstart, nend in nodes)
-                      for start, end in runs), 'dispatch_unverified')
+                  all(start < end for start, end in runs) and
+                  all(left[1] <= right[0] for left, right in zip(runs, runs[1:])),
+                  'dispatch_unverified')
+            starts = [start for start, _ in runs]
+            covered = set()
+            for nstart, nend in nodes:
+                i = bisect_right(starts, nstart) - 1
+                _need(i >= 0 and nend <= runs[i][1] and
+                      not (i > 0 and runs[i - 1][1] == nstart == nend),
+                      'dispatch_unverified')
+                covered.add(i)
+            _need(len(covered) == self.runs, 'dispatch_unverified')
             return {'dispatch_verified': True, 'backend': 'CUDAExecutionProvider',
                     'cuda_node_events': len(nodes), 'inference_runs': self.runs, 'instrumented': True}
         except EngineError:

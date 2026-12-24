@@ -41,7 +41,7 @@ def measure(payload):
     result = profiles.measure(payload['profile'], profile, split, seed)
     result['details']['executed_backend'] = target
     if target != 'cpu':
-        admission.validate_dispatch(profile, result['details'])
+        admission.validate_dispatch(profile, result['details'], result['total'])
         final = kernels.probe(target)
         require(final['device_key'] == before['device_key'], 'device_changed')
         result['details'].update(device_key=final['device_key'],
