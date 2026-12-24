@@ -131,6 +131,25 @@ def _verify_file(path, expected):
         raise GGUFError('invalid_artifact') from None
 
 
+def _effective_cases(model, groups, split, context):
+    """Check actual model inputs before scoring any one group."""
+    seen, selected = set(), []
+    vocab = model.n_vocab()
+    _need(_integer(vocab, 1, 2**31 - 1), 'invalid_vocabulary')
+    for group, rows in groups.items():
+        for case in rows:
+            ids = model.tokenize(case['prompt'].encode('utf-8'), add_bos=True, special=False)
+            _need(type(ids) is list and 0 < len(ids) < context, 'context_exceeded')
+            _need(all(_integer(token, 0, vocab - 1) for token in ids)
+                  and case['expected_token'] < vocab, 'invalid_case')
+            sequence = tuple(ids)
+            _need(sequence not in seen, 'duplicate_token_sequence')
+            seen.add(sequence)
+            if group == split:
+                selected.append((ids, case['expected_token']))
+    return selected, vocab
+
+
 def measure(manifest, config, split, seed):
     variants = _validate(manifest)
     base, space = manifest['base'], manifest['space']
@@ -176,12 +195,10 @@ def measure(manifest, config, split, seed):
               and cp.n_ctx == config['n_ctx'] and cp.n_batch == config['n_batch']
               and cp.n_threads == config['n_threads'] and cp.n_threads_batch == config['n_threads']
               and mp.n_gpu_layers == 0 and bool(mp.use_mmap) == config['use_mmap'], 'unsupported_options')
+        data, vocab = _effective_cases(model, manifest['cases'], split, config['n_ctx'])
+        case_digest = hashlib.sha256(json.dumps(data, separators=(',', ':')).encode('ascii')).hexdigest()
         correct = 0
-        for case in manifest['cases'][split]:
-            tokens = model.tokenize(case['prompt'].encode('utf-8'), add_bos=True, special=False)
-            _need(type(tokens) is list and 0 < len(tokens) < config['n_ctx'], 'context_exceeded')
-            vocab = model.n_vocab()
-            _need(_integer(vocab, 1, 2**31 - 1) and case['expected_token'] < vocab, 'invalid_case')
+        for tokens, expected_token in data:
             model.reset()
             _need(model.n_tokens == 0, 'unsupported_options')
             model.eval(tokens)
@@ -190,10 +207,7 @@ def measure(manifest, config, split, seed):
             _need(len(scores) == vocab and all(math.isfinite(float(score)) for score in scores), 'unsupported_options')
             best = max(scores)
             winners = [i for i, score in enumerate(scores) if score == best]
-            correct += len(winners) == 1 and winners[0] == case['expected_token']
-        data = manifest['cases'][split]
-        case_digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True,
-                                                separators=(',', ':')).encode('ascii')).hexdigest()
+            correct += len(winners) == 1 and winners[0] == expected_token
         result = {'correct': correct, 'total': len(manifest['cases'][split]),
                   'effective': dict(config), 'case_digest': case_digest,
                   'details': {'cpu_only': True, 'greedy': True, 'runtime_version': version,

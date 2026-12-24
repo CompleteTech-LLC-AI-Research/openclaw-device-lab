@@ -39,7 +39,7 @@ class FakeLlama:
 
     def tokenize(self, prompt, add_bos, special):
         assert add_bos and not special
-        return [0, 1]
+        return [0, {b'a': 1, b'dev': 2, b'confirm': 3}[prompt.split()[0]]]
 
     def reset(self):
         self.n_tokens = 0
@@ -124,6 +124,26 @@ class GGUFTests(unittest.TestCase):
             mutate(manifest)
             with self.subTest(manifest=manifest['schema']), self.assertRaises(gguf.GGUFError):
                 gguf.plan(manifest)
+
+    def test_distinct_strings_with_identical_tokens_rejected_before_grading(self):
+        for split in ('dev', 'confirm-1'):
+            rows = self.manifest['cases'][split]
+            rows.append({'prompt': 'dev alias', 'expected_token': 2})
+            try:
+                with self.subTest(split=split), mock.patch.object(FakeLlama, 'eval') as evaluate:
+                    with self.assertRaisesRegex(gguf.GGUFError, '^duplicate_token_sequence$'):
+                        self.measure()
+                    evaluate.assert_not_called()
+            finally:
+                rows.pop()
+
+    def test_case_binding_uses_effective_tokens(self):
+        before = self.measure()['case_digest']
+        self.manifest['cases']['baseline'][0]['prompt'] = 'a different string'
+        self.assertEqual(self.measure()['case_digest'], before)
+        with mock.patch.object(FakeLlama, 'tokenize', autospec=True,
+                               side_effect=lambda self, raw, **kw: [1, raw[0] % 4]):
+            self.assertNotEqual(self.measure()['case_digest'], before)
 
     def test_digest_mismatch_and_missing_artifact(self):
         with open(self.path, 'ab') as f:

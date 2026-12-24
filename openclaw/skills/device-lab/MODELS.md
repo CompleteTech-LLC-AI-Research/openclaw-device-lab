@@ -29,6 +29,8 @@ The input limit is 512 KiB for both the file and its normalized JSON. Duplicate 
 
 Each arm includes loading, hashing, grading and worker teardown. Different models use different cases and no results should be compared across profiles. The default shortcut without a manifest runs generated classifier inputs only.
 
+The three development seeds repeat the supplied development inputs for timing. Count them as a single quality cohort. GGUF preflight tokenizes all groups before inference and rejects any duplicate model input, including different strings that tokenize identically. Scoring uses only the selected split. Comparisons bind the exact token IDs and expected answers.
+
 ## GGUF next-token inference
 
 Use an installed CPU build of `llama-cpp-python` in the isolated interpreter's environment. Each named variant must be one regular local GGUF file of a fixed model revision with a distinct digest and file type. Choose model metadata, tokenizer, numeric file types and expected token IDs from independent artifact records. The example values below illustrate the structure and cannot identify a usable model.
