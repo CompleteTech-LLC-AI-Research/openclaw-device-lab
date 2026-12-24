@@ -4,6 +4,8 @@
 
 Use `scripts/tune.py` from this installed skill with a privately provisioned model, expected answers and trusted runtime. The three profiles use the same search, worker controls and replay. No runtime, weight file or network service is bundled or fetched. Only run models and native libraries you trust. Worker process limits do not provide a security boundary for malicious native code.
 
+Provision a trusted isolated Python interpreter with the required packages and native libraries discoverable by that interpreter. The worker starts the same interpreter in isolated mode with a clean environment. It does not inherit ambient library path settings such as `LD_LIBRARY_PATH` or `PYTHONPATH`. Arrange native library discovery through the trusted runtime installation before starting an experiment.
+
 ## Run a pinned workload
 
 1. Keep the approved UTF-8 JSON manifest and model files read-only and outside the skill. Keep the trusted SHA-256 of the **exact manifest bytes**, including the final newline if present, separately. A digest detects changes and does not establish authorship.
