@@ -210,6 +210,60 @@ class SearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_search(strategy='unknown')
 
+    def test_coverage_prior_dev_cohorts_cannot_be_confirmation(self):
+        for scenario in ('failed_quality', 'mismatched_pair', 'earlier_pair'):
+            with self.subTest(scenario=scenario):
+                holdout = hashlib.sha256(b'confirm-2').hexdigest()
+                first_trial = True
+                def measured(c, s, seed, timeout):
+                    nonlocal first_trial
+                    r = runner(c, s, seed, timeout)
+                    r['elapsed_ns'] = 100 if c['x'] == 1 else 80
+                    if s == 'dev' and c['x'] == 2:
+                        if scenario == 'failed_quality':
+                            r['case_digest'], r['correct'] = holdout, 3
+                        elif scenario == 'mismatched_pair':
+                            r['case_digest'] = holdout
+                        elif seed == 29:
+                            r['correct'] = 3
+                    if scenario == 'earlier_pair' and first_trial and s == 'dev' and seed == 17:
+                        r['case_digest'] = holdout
+                    if c['x'] == 2 and s == 'dev' and (scenario != 'earlier_pair' or seed == 29):
+                        first_trial = False
+                    return r
+                r = search({'x': 1}, {'x': [1, 2, 3]}, measured,
+                           strategy='coverage', clock=Ticks(), max_trials=2)
+                self.assertEqual(r['trials'][0]['reason'],
+                                 'cohort_mismatch' if scenario == 'mismatched_pair' else 'quality_failed')
+                self.assertEqual(r['trials'][1]['reason'], 'confirmation_not_fresh')
+                self.assertEqual(r['incumbent'], {'x': 1})
+                self.assertTrue(verify_report(r))
+
+    def test_coverage_failed_confirmation_cannot_be_later_dev(self):
+        seen_confirmation = False
+        def measured(c, s, seed, timeout):
+            nonlocal seen_confirmation
+            r = runner(c, s, seed, timeout)
+            r['elapsed_ns'] = 100 if c['x'] == 1 else 80
+            if s == 'confirm-1':
+                seen_confirmation = True
+                r['correct'] = 3
+            elif s == 'dev' and seen_confirmation:
+                r['case_digest'] = hashlib.sha256(b'confirm-1').hexdigest()
+            return r
+        r = search({'x': 1}, {'x': [1, 2, 3]}, measured,
+                   strategy='coverage', clock=Ticks(), max_trials=2)
+        self.assertEqual([t['reason'] for t in r['trials']],
+                         ['quality_failed', 'confirmation_not_fresh'])
+        self.assertEqual(r['incumbent'], {'x': 1})
+        self.assertTrue(verify_report(r))
+
+    def test_coverage_repeated_dev_and_fresh_confirmation_are_valid(self):
+        r = self.run_search(strategy='coverage')
+        self.assertEqual(r['trials'][0]['reason'], 'confirmed_gain')
+        self.assertEqual(r['incumbent'], {'x': 2})
+        self.assertTrue(verify_report(r))
+
     def test_coverage_budget_and_quarantine_are_replayable(self):
         r = search({'x': 1}, {'x': [1, 2]}, runner, strategy='coverage',
                    seconds=1, clock=Ticks(400_000_000))

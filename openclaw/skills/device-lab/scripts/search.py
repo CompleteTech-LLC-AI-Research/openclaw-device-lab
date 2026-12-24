@@ -171,6 +171,7 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
     tried = set()
     misses = 0
     consumed_confirms = set()
+    dev_digests = set()
     visited = {_wire(base)}
     counts = {key: 0 for key in axes}
     attempted = {key: [] for key in axes}
@@ -203,7 +204,8 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
         trials.append(trial)
         reason = None
         gains = []
-        dev_digests = set()
+        if strategy == 'classic':
+            dev_digests.clear()  # Historical replay checked development within each trial.
         failed_lane = None
         current_confirm = set()
         for split, seed, order in [('dev', 17, ('incumbent', 'candidate')),
@@ -221,17 +223,25 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
                     value = candidate[selected_axis]
                     if _wire(value) not in {_wire(v) for v in attempted[selected_axis]}:
                         attempted[selected_axis].append(value)
-                if (strategy == 'coverage' and split.startswith('confirm-') and
-                        status != 'ok' and type(result) is dict and
-                        type(result.get('case_digest')) is str and
-                        re.fullmatch(r'[0-9a-f]{64}', result['case_digest'])):
-                    consumed_confirms.add(result['case_digest'])
                 if status != 'ok':
+                    # A failed arm can still expose cases. Preserve the original
+                    # failure, including quarantine, while retiring its digest.
+                    if (strategy == 'coverage' and type(result) is dict and
+                            type(result.get('case_digest')) is str and
+                            re.fullmatch(r'[0-9a-f]{64}', result['case_digest'])):
+                        seen = dev_digests if split == 'dev' else consumed_confirms
+                        seen.add(result['case_digest'])
                     reason = status
                     failed_lane = lane
                     break
-                if split.startswith('confirm-'):
-                    digest = result['case_digest']
+                digest = result['case_digest']
+                if split == 'dev':
+                    # Record both arms even when the pair later fails to match.
+                    dev_digests.add(digest)
+                    if strategy == 'coverage' and digest in consumed_confirms:
+                        reason = 'confirmation_not_fresh'
+                        break
+                else:
                     if digest not in current_confirm:
                         fresh = (digest not in consumed_confirms and digest not in dev_digests
                                  and (baseline is None or digest != baseline.get('case_digest')))
@@ -247,8 +257,6 @@ def search(base, space, runner, *, max_trials=8, seconds=60, plateau=6,
             if a['case_digest'] != b['case_digest'] or a['total'] != b['total']:
                 reason = 'cohort_mismatch'
                 break
-            if split == 'dev':
-                dev_digests.add(a['case_digest'])
             gains.append(b['elapsed_ns'] * 100 <= a['elapsed_ns'] * (100 - min_gain_pct))
             if strategy == 'coverage' and split == 'dev' and not gains[-1]:
                 reason = 'insufficient_gain'
