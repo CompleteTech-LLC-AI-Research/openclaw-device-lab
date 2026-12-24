@@ -1,5 +1,6 @@
 """Private regression tests on public-safe inputs; no untrusted execution."""
 
+from functools import cache
 import json
 import unittest
 
@@ -9,8 +10,14 @@ from .demo import scripted
 from .oracles import (LANES, MAX_ACTION, MAX_PROMPT, MAX_REPLY, cases, check)
 
 
+@cache
+def _development_cases():
+    # Only immutable input bytes and frozen Case values; never cache packets or outcomes.
+    return cases('development')
+
+
 def select(skill, variant='base', positive=True):
-    return next(c for c in cases('development')
+    return next(c for c in _development_cases()
                 if (c.skill, c.variant, c.positive) == (skill, variant, positive))
 
 

@@ -51,17 +51,18 @@ def grade(**changes):
 
 
 class Flow:
-    def __init__(self, base, realm):
+    def __init__(self, base, realm, *, seed_proofs=True):
         self.j = Journal.create(base, realm)
         self.base, self.realm, self.path = base, realm, base / realm
         self.n = self.arm = 0
         self.last = None
         self.hashes = {}
         self.confirmations = set()
-        for tag in ('grant', 'denial', 'lease', 'entry', 'armed', 'binding', 'basis',
-                    'readback', 'restore', 'clearance', 'grade', 'corrected', 'long_run',
-                    'confirm', 'revoked'):
-            self.j.put_raw(('synthetic:' + tag).encode())
+        if seed_proofs:
+            for tag in ('grant', 'denial', 'lease', 'entry', 'armed', 'binding', 'basis',
+                        'readback', 'restore', 'clearance', 'grade', 'corrected', 'long_run',
+                        'confirm', 'revoked'):
+                self.j.put_raw(('synthetic:' + tag).encode())
 
     def event(self, kind, data, **overrides):
         producer = {'before': 'controller', 'decision': 'controller',
@@ -160,11 +161,11 @@ class Synthetic(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.area)
         self.i = 0
 
-    def new(self, realm='fixture'):
+    def new(self, realm='fixture', *, seed_proofs=True):
         self.i += 1
         base = self.area / f'synthetic-{self.i}'
         base.mkdir(mode=0o700)
-        return Flow(base, realm)
+        return Flow(base, realm, seed_proofs=seed_proofs)
 
     def child(self, code, *args, stdin=None, expected=0):
         # Same interpreter, no bytecode, no inherited Python path or live dependencies.

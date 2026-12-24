@@ -30,7 +30,8 @@ class ContractTests(Synthetic):
         self.assertEqual(f.j.records()[0]['event']['data']['build_id'], h('candidate'))
 
     def test_each_context_binding_required(self):
-        f = self.new()
+        # Validation reads only the event, not the journal's raw proof objects.
+        f = self.new(seed_proofs=False)
         for field in context():
             data = context()
             del data[field]
