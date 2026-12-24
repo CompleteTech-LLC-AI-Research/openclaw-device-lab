@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "machine_sha256": "<lowercase SHA256 of the enrolled machine ID without a newline>",
+  "boot_id": "<current enrolled boot UUID>",
+  "peer_uid": 0,
+  "expires_unix": 0,
+  "release_sha256": "<host_authority.release_digest() from the trusted service installation>",
+  "allowed": {
+    "vm_swappiness": [],
+    "sched_autogroup_enabled": []
+  }
+}

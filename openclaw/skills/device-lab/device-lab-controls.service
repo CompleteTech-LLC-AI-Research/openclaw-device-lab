@@ -1,0 +1,45 @@
+# CompleteTech LLC · Optional, separately provisioned Linux controller
+[Unit]
+Description=OpenClaw Device Lab bounded Linux controls
+After=systemd-sysctl.service local-fs.target
+ConditionPathExists=/etc/openclaw-device-lab/host-policy.json
+StartLimitIntervalSec=60
+StartLimitBurst=6
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=6s
+WatchdogSignal=SIGKILL
+KillMode=control-group
+SendSIGKILL=yes
+FinalKillSignal=SIGKILL
+TimeoutStartSec=15s
+TimeoutStopSec=3s
+Restart=always
+RestartSec=1s
+User=root
+Group=openclaw-device-lab
+ExecStart=/usr/bin/python3 -IBS /opt/openclaw-device-lab/controller/host_service.py
+WorkingDirectory=/
+RuntimeDirectory=openclaw-device-lab
+RuntimeDirectoryMode=0711
+StateDirectory=openclaw-device-lab
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadOnlyPaths=/proc/sys
+ReadWritePaths=-/proc/sys/vm/swappiness -/proc/sys/kernel/sched_autogroup_enabled
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
