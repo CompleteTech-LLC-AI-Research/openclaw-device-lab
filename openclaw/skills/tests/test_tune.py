@@ -1,5 +1,6 @@
 """Run the installed OpenClaw skill from a clean, unrelated directory."""
 import json
+from hashlib import sha256
 from pathlib import Path
 import shutil
 import subprocess
@@ -62,6 +63,39 @@ class InstalledTuning(unittest.TestCase):
         partial = json.loads(self.invoke('verify', data=b''.join(lines[:2]), code=3))
         self.assertEqual(partial['status'], 'incomplete_hold')
         self.assertIsNone(partial['recommendation'])
+
+    def test_replay_rejects_rechained_contradictions(self):
+        raw = self.invoke('baseline')
+        records = list(map(json.loads, raw.splitlines()))
+
+        def rechained(mutate):
+            lines = json.loads(json.dumps(records))
+            mutate(lines)
+            tip = '0' * 64
+            output = []
+            for line in lines:
+                body = {k: line[k] for k in ('seq', 'prior', 'kind', 'data')}
+                body['prior'] = tip
+                canonical = lambda x: json.dumps(x, sort_keys=True, separators=(',', ':'),
+                                                  ensure_ascii=False).encode()
+                tip = sha256(canonical(body)).hexdigest()
+                output.append(canonical({**body, 'sha256': tip}) + b'\n')
+            return b''.join(output), tip
+
+        mutations = [
+            lambda r: r[0]['data'].__setitem__('workload', 'device-lab/gguf/1'),
+            lambda r: r[0]['data'].__setitem__('workload', 'device-lab/linear/1'),
+            lambda r: r[0]['data'].__setitem__('workload', 'device-lab/onnx-classifier/1'),
+            lambda r: r[0]['data'].__setitem__('binding', 'f' * 64),
+            lambda r: r[0]['data'].__setitem__('manifest_sha256', 'f' * 64),
+            lambda r: r[0]['data'].__setitem__('runtimes', []),
+            lambda r: r[-1]['data'].__setitem__('events', []),
+        ]
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                evidence, tip = rechained(mutate)
+                self.invoke('verify', '--tip', tip, data=evidence, code=2)
+        self.invoke('verify', data=raw)
 
     def test_refusal_and_resource_hold(self):
         for args in (('run', '--trials', '129'), ('baseline', '--cuda'),

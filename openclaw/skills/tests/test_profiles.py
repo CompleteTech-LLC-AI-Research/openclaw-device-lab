@@ -87,6 +87,9 @@ class InstalledProfiles(unittest.TestCase):
         log = self.invoke('baseline', raw, code=3)
         self.assertEqual(json.loads(log.splitlines()[-1])['data']['baseline']['error'],
                          'sha256_mismatch')
+        replay = json.loads(self.invoke('verify', log, sign=False, code=3))
+        self.assertEqual(replay['workload'], 'device-lab/gguf/1')
+        self.assertIsNone(replay['recommendation'])
 
     def test_onnx_plan_and_missing_graph_refusal(self):
         base = dict(engine='onnxruntime', model='fp32', context=16,
@@ -101,6 +104,9 @@ class InstalledProfiles(unittest.TestCase):
         log = self.invoke('baseline', raw, code=3)
         self.assertEqual(json.loads(log.splitlines()[-1])['data']['baseline']['error'],
                          'artifact_unavailable')
+        replay = json.loads(self.invoke('verify', log, sign=False, code=3))
+        self.assertEqual(replay['workload'], 'device-lab/onnx-classifier/1')
+        self.assertIsNone(replay['recommendation'])
 
 
 if __name__ == '__main__':

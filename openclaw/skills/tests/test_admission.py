@@ -1,5 +1,7 @@
 """An installed copy with a deterministic fake accelerator and no vendor imports."""
 import json
+from hashlib import sha256
+import copy
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,6 +10,19 @@ from tempfile import TemporaryDirectory
 import unittest
 
 SKILL = Path(__file__).resolve().parents[1] / 'device-lab'
+sys.path.insert(0, str(SKILL / 'scripts'))
+import admission
+
+
+def rechain(events):
+    def encode(value):
+        return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+    prior = '0' * 64
+    for event in events:
+        event.pop('sha256')
+        event['prior'] = prior
+        prior = event['sha256'] = sha256(encode(event)).hexdigest()
+    return b''.join(encode(e) + b'\n' for e in events)
 
 # Exercise the entire launcher, router, measurement, selection and replay. Fake
 # accelerator math runs on CPU. Never import or call a device library here.
@@ -73,16 +88,45 @@ class AdmissionTests(unittest.TestCase):
         self.assertTrue(base['details']['kernel_parity_verified'])
         self.assertEqual(json.loads(self.invoke('verify', raw=trace))['selected_backend'], 'cuda')
         # Even with a recomputed record chain a forged runtime key contradicts the proof.
-        from hashlib import sha256
-        def encode(value):
-            return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+        original = copy.deepcopy(events)
         events[1]['data']['observation']['device_key'] = 'b' * 64
-        prior = '0' * 64
-        for event in events:
-            event.pop('sha256')
-            event['prior'] = prior
-            prior = event['sha256'] = sha256(encode(event)).hexdigest()
-        self.invoke('verify', raw=b''.join(encode(e) + b'\n' for e in events), code=2)
+        self.invoke('verify', raw=rechain(events), code=2)
+        events = copy.deepcopy(original)
+        events[0]['data']['device_index'] = True
+        self.invoke('verify', raw=rechain(events), code=2)
+        for index in (-1, 64, True):
+            with self.subTest(index=index):
+                events = copy.deepcopy(original)
+                events[0]['data']['device_index'] = index
+                events[2]['data']['route']['device_index'] = index
+                self.invoke('verify', raw=rechain(events), code=2)
+        events = copy.deepcopy(original)
+        events[1]['data']['started'] = False
+        self.invoke('verify', raw=rechain(events), code=2)
+        events = copy.deepcopy(original)
+        after = next(e['data'] for e in events if e['kind'] == 'event'
+                     and e['data']['kind'] == 'after' and e['data']['status'] == 'ok')
+        after['result']['details']['kernel_dispatches'] = True
+        events[-1]['data']['baseline']['details']['kernel_dispatches'] = True
+        self.invoke('verify', raw=rechain(events), code=2)
+
+    def test_onnx_dispatch_binds_counts_and_instrumentation(self):
+        config = {'engine': 'onnxruntime-cuda'}
+        details = {'cases': 2, 'dispatch': {'dispatch_verified': True,
+                   'instrumented': True, 'backend': 'CUDAExecutionProvider',
+                   'inference_runs': 2, 'cuda_node_events': 2}}
+        admission.validate_dispatch(config, details, 2)
+        for field, value in [('cases', True), ('inference_runs', True),
+                             ('cuda_node_events', True), ('instrumented', False),
+                             ('cases', 3), ('inference_runs', 0), ('cuda_node_events', 1)]:
+            with self.subTest(field=field, value=value):
+                bad = copy.deepcopy(details)
+                (bad if field == 'cases' else bad['dispatch'])[field] = value
+                with self.assertRaises(ValueError):
+                    admission.validate_dispatch(config, bad, 2)
+        for total in (True, None, 0, 3):
+            with self.subTest(total=total), self.assertRaises(ValueError):
+                admission.validate_dispatch(config, details, total)
 
     def test_auto_fallback_and_explicit_refusals(self):
         trace = self.invoke('run', '--backend', 'auto', '--device-index', '9',

@@ -206,6 +206,46 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(engines.EngineError, '^gpu_baseline_forbidden$'):
             engines.plan(m)
 
+    def test_cuda_run_evidence_is_distinct_and_unambiguous(self):
+        import tempfile
+
+        def run(ts, duration):
+            return {'cat': 'Session', 'name': 'model_run', 'ts': ts, 'dur': duration}
+
+        def node(ts, duration):
+            return {'cat': 'Node', 'name': 'x_kernel_time', 'ts': ts, 'dur': duration,
+                    'args': {'provider': 'CUDAExecutionProvider'}}
+
+        cases = [
+            ('separate', [run(0, 3), run(4, 3), node(1, 1), node(5, 1)], True),
+            ('adjacent', [run(0, 3), run(3, 3), node(1, 1), node(4, 1)], True),
+            ('repeated runs', [run(0, 3), run(0, 3), node(1, 1)], False),
+            ('overlap', [run(0, 4), run(3, 3), node(1, 1), node(4, 1)], False),
+            ('missing run evidence', [run(0, 3), run(4, 3), node(1, 1)], False),
+            ('repeated nodes cannot cover a missing run',
+             [run(0, 3), run(4, 3), node(1, 1), node(1, 1)], False),
+            ('coincident nodes in one run', [run(0, 3), run(4, 3), node(1, 1), node(1, 1), node(5, 1)], True),
+            ('unassociated node', [run(0, 3), run(4, 3), node(1, 1), node(5, 1), node(8, 1)], False),
+            ('ambiguous boundary', [run(0, 3), run(3, 3), node(1, 1), node(3, 0), node(4, 1)], False),
+            ('zero run', [run(0, 0), run(4, 3), node(0, 0), node(5, 1)], False),
+            ('infinite run end', [run(1e308, 1e308), run(4, 3), node(5, 1)], False),
+            ('infinite node end', [run(0, 3), run(4, 3), node(1, 1), node(1e308, 1e308)], False),
+        ]
+        for name, events, valid in cases:
+            with self.subTest(name=name):
+                scratch = tempfile.TemporaryDirectory()
+                path = os.path.join(scratch.name, 'profile.json')
+                with open(path, 'w') as f:
+                    json.dump(events, f)
+                predictor = engines._CudaPredictor(types.SimpleNamespace(end_profiling=lambda: path), [], None, scratch)
+                predictor.runs = 2
+                if valid:
+                    self.assertEqual(predictor.finish()['inference_runs'], 2)
+                else:
+                    with self.assertRaisesRegex(engines.EngineError, '^dispatch_unverified$'):
+                        predictor.finish()
+                self.assertFalse(os.path.exists(scratch.name))
+
     def test_non_regular_and_inert_context_refused(self):
         import os
         import tempfile
