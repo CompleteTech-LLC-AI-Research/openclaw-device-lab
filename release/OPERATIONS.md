@@ -8,6 +8,18 @@ Supply absolute paths and SHA-256 pins from a separate trusted checkpoint,
 operator's current route, budget, role, release applicability and revocations
 first. No command issues, signs, consumes or renews authority.
 
+## Source downloads
+
+Git ZIP and tar archives include the reviewed source paths listed in
+`.gitattributes`. Keep the literal file entries in `.gitignore` and
+`.gitattributes` in sync. Include the parent directories in both lists.
+The archive test checks the bytes of every included file and verifies that
+unlisted files stay out even if someone adds them to the index.
+
+Archive rules only affect downloads. Anyone with repository access can
+read tracked files and history. Keep private handoffs and evidence outside
+Git. The release checks below still apply independently.
+
 ## One private sequence
 
 ```sh

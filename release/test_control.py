@@ -1,11 +1,14 @@
 """Index operations run only against disposable new repositories."""
+import io
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -468,6 +471,33 @@ class OfflineGate(unittest.TestCase):
         for paths in (WIDER[::-1], WIDER * 2, ['grading/A/a.py', 'grading/a/b.py']):
             with self.assertRaises(Hold):
                 checked_paths(paths, successor=True)
+
+    def test_archives_include_only_reviewed_source_files(self):
+        # Test the committed attribute rules in a disposable Git index. The
+        # source tree itself may have been unpacked from a GitHub download.
+        rules = (SOURCE_ROOT / '.gitignore').read_text().splitlines()
+        expected = {s[2:] for s in rules if s.startswith('!/') and not s.endswith('/')}
+        self.assertIn('openclaw/skills/device-lab/SKILL.md', expected)
+        self.assertIn('openclaw/skills/device-lab/scripts/tune.py', expected)
+        files = {name: (SOURCE_ROOT / name).read_bytes() for name in expected}
+        self.write(files)
+        self.git('add', '--', *sorted(expected))
+        # Even an accidental tracked addition must stay out of a source ZIP.
+        blob = self.git('rev-parse', ':README.md').decode().strip()
+        for name in ('private.txt', 'grading/notes.json', 'openclaw/skills/device-lab/.env'):
+            self.git('update-index', '--add', '--cacheinfo', '100644', blob, name)
+        tree = self.git('write-tree').decode().strip()
+        with tarfile.open(fileobj=io.BytesIO(self.git('archive', '--format=tar', tree))) as archive:
+            members = [row for row in archive if not row.isdir()]
+            self.assertCountEqual([row.name for row in members], expected)
+            for row in members:
+                self.assertTrue(row.isfile())
+                self.assertEqual(archive.extractfile(row).read(), files[row.name], row.name)
+        with zipfile.ZipFile(io.BytesIO(self.git('archive', '--format=zip', tree))) as archive:
+            members = [row for row in archive.infolist() if not row.is_dir()]
+            self.assertCountEqual([row.filename for row in members], expected)
+            for row in members:
+                self.assertEqual(archive.read(row), files[row.filename], row.filename)
 
     def test_hidden_extra_and_intent_only_index_entries(self):
         self.prepare(wider=True)
