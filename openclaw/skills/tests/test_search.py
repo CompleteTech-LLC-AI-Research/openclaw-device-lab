@@ -1,0 +1,154 @@
+import copy
+import hashlib
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'device-lab' / 'scripts'))
+from search import search, verify_report
+
+
+class Ticks:
+    def __init__(self, step=1):
+        self.value = 0
+        self.step = step
+    def __call__(self):
+        self.value += self.step
+        return self.value
+
+
+def runner(config, split, seed, timeout_s):
+    return dict(elapsed_ns=80 if config['x'] == 2 else 100, correct=4, total=4,
+                peak_bytes=100, effective=config, case_digest=hashlib.sha256(split.encode()).hexdigest(),
+                restored=True, details={})
+
+
+class SearchTests(unittest.TestCase):
+    def run_search(self, fn=runner, **kwargs):
+        return search({'x': 1}, {'x': [1, 2]}, fn, clock=Ticks(), **kwargs)
+
+    def test_promotion_and_replay(self):
+        events = []
+        r = self.run_search(on_event=events.append)
+        self.assertEqual(r['incumbent'], {'x': 2})
+        self.assertEqual(r['trials'][0]['reason'], 'confirmed_gain')
+        self.assertEqual(len(r['trials'][0]['samples']), 8)
+        self.assertEqual(events, r['events'])
+        self.assertTrue(verify_report(r))
+        bad = copy.deepcopy(r)
+        bad['trials'][0]['decision'] = 'reject'
+        self.assertFalse(verify_report(bad))
+        bad = copy.deepcopy(r)
+        next(e for e in bad['events'] if e['kind'] == 'after')['result']['elapsed_ns'] = 1
+        self.assertFalse(verify_report(bad))
+
+    def test_ties_use_three_pairs_without_confirmation(self):
+        def tied(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            r['elapsed_ns'] = 100
+            return r
+        r = self.run_search(tied)
+        self.assertEqual(r['incumbent'], {'x': 1})
+        self.assertEqual(r['trials'][0]['reason'], 'insufficient_gain')
+        self.assertEqual(len(r['trials'][0]['samples']), 6)
+        self.assertTrue(verify_report(r))
+
+    def test_wrong_output_and_effective_mismatch(self):
+        for field in ('correct', 'effective'):
+            def wrong(c, s, seed, timeout):
+                r = runner(c, s, seed, timeout)
+                if c['x'] == 2:
+                    r[field] = 3 if field == 'correct' else {'x': 1}
+                return r
+            r = self.run_search(wrong)
+            self.assertEqual(r['incumbent'], {'x': 1})
+            self.assertEqual(r['trials'][0]['reason'], 'quality_failed' if field == 'correct' else 'effective_mismatch')
+            self.assertTrue(verify_report(r))
+
+    def test_quarantine_and_callback_interrupt(self):
+        def fail(c, s, seed, timeout):
+            if s != 'baseline':
+                raise RuntimeError('private detail')
+            return runner(c, s, seed, timeout)
+        r = self.run_search(fail)
+        self.assertEqual(r['stop'], 'quarantine')
+        self.assertNotIn('private detail', str(r))
+        self.assertTrue(verify_report(r))
+        def interrupt(e):
+            if e['kind'] == 'before':
+                raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_search(on_event=interrupt)
+
+
+    def test_fresh_confirmation_and_zero_peak(self):
+        def stale(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            if s.startswith('confirm-'):
+                r['case_digest'] = hashlib.sha256(b'dev').hexdigest()
+            return r
+        r = self.run_search(stale)
+        self.assertEqual(r['trials'][0]['reason'], 'confirmation_not_fresh')
+        self.assertEqual(r['incumbent'], {'x': 1})
+        self.assertTrue(verify_report(r))
+        def zero(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            r['peak_bytes'] = 0
+            return r
+        self.assertEqual(self.run_search(zero)['stop'], 'invalid_result')
+
+    def test_consumed_confirmation_cannot_be_reused(self):
+        def repeated(c, s, seed, timeout):
+            r = runner(c, s, seed, timeout)
+            if s.startswith('confirm-'):
+                r['case_digest'] = hashlib.sha256(b'same-confirm').hexdigest()
+                if c['x'] == 2:
+                    r['elapsed_ns'] = 100
+            elif c['x'] == 3:
+                r['elapsed_ns'] = 80
+            return r
+        r = search({'x': 1}, {'x': [1, 2, 3]}, repeated, clock=Ticks())
+        self.assertEqual([t['reason'] for t in r['trials']],
+                         ['insufficient_gain', 'confirmation_not_fresh'])
+        self.assertTrue(verify_report(r))
+
+    def test_incumbent_failure_and_error_shapes(self):
+        def fail(c, s, seed, timeout):
+            if s == 'dev' and c['x'] == 1:
+                return {'error': 'unavailable', 'restored': True, 'elapsed_ns': 2}
+            return runner(c, s, seed, timeout)
+        r = self.run_search(fail)
+        self.assertEqual(r['stop'], 'incumbent_runner_error')
+        self.assertEqual(len(r['trials']), 1)
+        self.assertTrue(verify_report(r))
+        r = self.run_search(lambda *args: [])
+        self.assertEqual(r['stop'], 'quarantine')
+        self.assertTrue(verify_report(r))
+
+    def test_priority_survives_roundtrip(self):
+        base = {'scheduler': 0, 'context': 0, 'memory': 0, 'precision': 0,
+                'model': 0, 'engine': 0}
+        space = {k: [0, 1] for k in base}
+        def tie(c, s, seed, timeout):
+            return dict(elapsed_ns=100, correct=1, total=1, peak_bytes=1, effective=c,
+                        case_digest=hashlib.sha256(s.encode()).hexdigest(), restored=True, details={})
+        r = search(base, json.loads(json.dumps(space, sort_keys=True)), tie,
+                   clock=Ticks(), max_trials=6)
+        changed = [next(k for k in base if t['candidate'][k] != t['before'][k]) for t in r['trials']]
+        self.assertEqual(changed, ['engine', 'model', 'precision', 'context', 'memory', 'scheduler'])
+        self.assertTrue(verify_report(r))
+
+    def test_limits(self):
+        r = self.run_search(max_trials=0)
+        self.assertEqual((r['stop'], len(r['trials'])), ('trial_limit', 0))
+        self.assertTrue(verify_report(r))
+        r = search({'x': 1}, {'x': [1, 2]}, runner, seconds=1, clock=Ticks(400_000_000))
+        self.assertEqual(r['stop'], 'budget_exhausted')
+        self.assertTrue(verify_report(r))
+        with self.assertRaises(ValueError):
+            self.run_search(max_trials=True)
+
+
+if __name__ == '__main__':
+    unittest.main()
