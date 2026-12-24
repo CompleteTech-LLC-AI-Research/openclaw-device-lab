@@ -69,6 +69,11 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(space['engine'], ['dense', 'sparse'])
         self.assertEqual(sel['reasons']['cuda'], 'insufficient_memory')
 
+    def test_error_is_never_admission(self):
+        for code in ('eligible', 'planned'):
+            with self.assertRaisesRegex(routing.RoutingError, '^invalid_probe$'):
+                routing.choose(self.base, self.space, 'cuda', {'cuda': {'error': code}})
+
     def test_pinned_baseline_and_failure(self):
         base, space, sel = routing.choose(self.base, self.space, 'rocm', {'rocm': probe('rocm')})
         self.assertEqual(base['engine'], 'rocm-64')

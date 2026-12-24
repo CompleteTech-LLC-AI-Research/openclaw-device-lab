@@ -15,7 +15,7 @@ For an operator's own model, read [the model guide](MODELS.md) before running an
 
 ### Detect hardware and choose a backend
 
-Run `python3 -IB "$TUNE" detect` for a passive inventory. It reports the platform, architecture, visible CPUs, shared instruction features, quota, physical RAM, cgroup headroom and vendor counts where available. PCI and DRM are two views of the same hardware. Do not sum them. Unknown fields remain null. Memory availability is a snapshot. No GPU driver is initialized. On other operating systems report the portable subset and the unsupported Linux worker requirement.
+Run `python3 -IB "$TUNE" detect` for a passive inventory. It reports the platform, architecture, visible CPUs, shared instruction features, quota, physical RAM, cgroup headroom and vendor counts where available. PCI and DRM are two views of the same hardware. Do not sum them. Unknown fields remain null. The visible cgroup bounds and system memory snapshot cannot establish effective limits. Hidden ancestors can impose tighter constraints, so effective available memory and CPU quota remain unknown. No GPU driver is initialized. On other operating systems report the portable subset and the unsupported Linux worker requirement.
 
 | Request | Choice |
 | --- | --- |
@@ -24,7 +24,7 @@ Run `python3 -IB "$TUNE" detect` for a passive inventory. It reports the platfor
 | One required runtime | Use `--backend cuda` or `--backend rocm`. A failed pin stops the request. Never relabel a CPU result as the requested device. |
 | Multiple visible GPUs | Add `--device-index N` for an ordinal within the inherited visibility mask. Each worker must see exactly one selected GPU. Ambiguous or unsupported masks fail closed. |
 
-Use `plan` first. A provisional GPU option is unmeasured. Run and baseline perform isolated runtime checks, include probe overhead in the time budget and recheck each GPU arm. Inspect `selection.reasons`, each arm's execution details and `selected_backend` in replay. CPU can remain selected if the budget expires before other eligible candidates get measured. Only completed, verified comparisons justify gains. A device fingerprint describes observed capabilities and is not a hardware identity credential.
+Use `plan` first. A provisional GPU option is unmeasured. Run and baseline perform isolated runtime checks, include probe overhead in the time budget and recheck each GPU arm. Inspect `selection.reasons`, each arm's execution details and `selected_backend` in replay. A completed comparison can retain CPU. A campaign that exhausts its time budget withholds the recommendation. Only completed, verified comparisons justify gains. A device fingerprint describes observed capabilities and is not a hardware identity credential.
 
 1. **Explain or plan** with `python3 -IB "$TUNE" plan`. This reads process limits and identifies the installed build. It never starts a trial.
 2. **Baseline only** with `python3 -IB "$TUNE" baseline > control.jsonl`. Verify the file, report the workload and stop. A baseline request never authorizes tuning.

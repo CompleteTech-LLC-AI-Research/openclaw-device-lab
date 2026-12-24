@@ -34,7 +34,8 @@ def _probe(name, result):
         raise RoutingError('invalid_probe')
     if set(result) == {'error'}:
         error = result['error']
-        if type(error) is not str or not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', error):
+        if (type(error) is not str or error in ('eligible', 'planned') or
+                not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', error)):
             raise RoutingError('invalid_probe')
         return error
     if set(result) != {'backend', 'device_key', 'free_bytes', 'total_bytes', 'reserve_bytes'}:

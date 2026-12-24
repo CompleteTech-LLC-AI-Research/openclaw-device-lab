@@ -44,10 +44,10 @@ class Fake:
 class HardwareTests(unittest.TestCase):
     def test_v2_ancestors_and_limits(self):
         result = hardware.probe(Fake())
-        self.assertEqual(result['cpu'], {'affinity_count': 4, 'quota_cores': [3, 2], 'cgroup_status': 'observed', 'logical_count': 8, 'features': None})
+        self.assertEqual(result['cpu'], {'affinity_count': 4, 'quota_cores': None, 'visible_quota_cores': [3, 2], 'cgroup_status': 'visible_only', 'logical_count': 8, 'features': None})
         self.assertEqual(result['memory'], {'total_bytes': 8388608, 'available_bytes': 4194304,
-            'cgroup_limit_bytes': 2500000, 'cgroup_headroom_bytes': 1000000,
-            'effective_available_bytes': 1000000, 'address_limit_bytes': 6000000, 'cgroup_status': 'observed'})
+            'visible_cgroup_limit_bytes': 2500000, 'visible_cgroup_headroom_bytes': 1000000,
+            'effective_available_bytes': None, 'address_limit_bytes': 6000000, 'cgroup_status': 'visible_only'})
         self.assertEqual(result['gpu']['pci']['status'], 'unknown')
 
     def test_v1_mapped_root_and_unlimited(self):
@@ -60,9 +60,21 @@ class HardwareTests(unittest.TestCase):
                         '/cpu/job/cpu.cfs_quota_us': '-1', '/cpu/job/cpu.cfs_period_us': '100000',
                         '/cpu/cpu.cfs_quota_us': '50000', '/cpu/cpu.cfs_period_us': '100000'})
         result = hardware.probe(f)
-        self.assertEqual(result['memory']['cgroup_headroom_bytes'], 3000000)
-        self.assertEqual(result['cpu']['quota_cores'], [1, 2])
-        self.assertEqual(result['memory']['cgroup_status'], 'observed')
+        self.assertEqual(result['memory']['visible_cgroup_headroom_bytes'], 3000000)
+        self.assertEqual(result['cpu']['visible_quota_cores'], [1, 2])
+        self.assertEqual(result['memory']['cgroup_status'], 'visible_only')
+        self.assertIsNone(result['memory']['effective_available_bytes'])
+        self.assertIsNone(result['cpu']['quota_cores'])
+
+    def test_namespace_root_cannot_attest_effective_limits(self):
+        f = Fake()
+        f.files['/proc/self/cgroup'] = '0::/\n'
+        f.files.update({'/cg/memory.max': '3000000', '/cg/cpu.max': '300000 100000'})
+        data = hardware.probe(f)
+        self.assertEqual(data['memory']['visible_cgroup_headroom_bytes'], 1000000)
+        self.assertEqual(data['cpu']['visible_quota_cores'], [3, 1])
+        self.assertIsNone(data['cpu']['quota_cores'])
+        self.assertIsNone(data['memory']['effective_available_bytes'])
 
     def test_unlimited_and_escaped_mount(self):
         f = Fake()
@@ -72,11 +84,11 @@ class HardwareTests(unittest.TestCase):
                         '/cg space/memory.max': 'max', '/cg space/memory.current': '3',
                         '/cg space/tenant/cpu.max': 'max 100000', '/cg space/cpu.max': 'max 100000'})
         r = hardware.probe(f)
-        self.assertEqual(r['memory']['cgroup_status'], 'observed')
-        self.assertIsNone(r['memory']['cgroup_limit_bytes'])
-        self.assertEqual(r['memory']['effective_available_bytes'], 4194304)
-        self.assertIsNone(r['cpu']['quota_cores'])
-        self.assertEqual(r['cpu']['cgroup_status'], 'observed')
+        self.assertEqual(r['memory']['cgroup_status'], 'visible_only')
+        self.assertIsNone(r['memory']['visible_cgroup_limit_bytes'])
+        self.assertIsNone(r['memory']['effective_available_bytes'])
+        self.assertIsNone(r['cpu']['visible_quota_cores'])
+        self.assertEqual(r['cpu']['cgroup_status'], 'visible_only')
 
     def test_v2_root_and_undelegated_child(self):
         f = Fake()
@@ -85,10 +97,10 @@ class HardwareTests(unittest.TestCase):
                         '/cg/tenant/job/cpu.max': FileNotFoundError(),
                         '/cg/tenant/cgroup.subtree_control': 'memory'})
         r = hardware.probe(f)
-        self.assertEqual(r['cpu']['cgroup_status'], 'observed')
-        self.assertEqual(r['cpu']['quota_cores'], [3, 2])
-        self.assertEqual(r['memory']['cgroup_status'], 'observed')
-        self.assertEqual(r['memory']['cgroup_headroom_bytes'], 1000000)
+        self.assertEqual(r['cpu']['cgroup_status'], 'visible_only')
+        self.assertEqual(r['cpu']['visible_quota_cores'], [3, 2])
+        self.assertEqual(r['memory']['cgroup_status'], 'visible_only')
+        self.assertEqual(r['memory']['visible_cgroup_headroom_bytes'], 1000000)
 
     def test_v2_missing_requires_positive_evidence(self):
         for key, content in [('/cg/cgroup.controllers', 'memory'),
@@ -163,11 +175,11 @@ class HardwareTests(unittest.TestCase):
     def test_identity_excludes_live_observations_and_tracks_limits(self):
         a = hardware.probe(Fake()); b = copy.deepcopy(a)
         b['memory']['available_bytes'] = 100; b['memory']['effective_available_bytes'] = 1
-        b['memory']['cgroup_headroom_bytes'] = 2; b['cpu']['affinity_count'] = 1
+        b['memory']['visible_cgroup_headroom_bytes'] = 2; b['cpu']['affinity_count'] = 1
         self.assertEqual(hardware.identity(a), hardware.identity(b))
-        b['memory']['cgroup_limit_bytes'] += 1
+        b['memory']['visible_cgroup_limit_bytes'] += 1
         self.assertNotEqual(hardware.identity(a), hardware.identity(b))
-        b = copy.deepcopy(a); b['cpu']['quota_cores'] = [1, 1]
+        b = copy.deepcopy(a); b['cpu']['visible_quota_cores'] = [1, 1]
         self.assertNotEqual(hardware.identity(a), hardware.identity(b))
         self.assertEqual(len(hardware.identity(a)), 64)
 

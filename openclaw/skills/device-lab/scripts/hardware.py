@@ -116,7 +116,7 @@ def _hierarchy(src, controller):
             matches.append((unified, mount, relative, root == PurePosixPath('/')))
     if len(matches) != 1:
         raise ValueError('ambiguous cgroup')
-    unified, mount, relative, real_root = matches[0]
+    unified, mount, relative, apparent_root = matches[0]
     current = mount / relative
     paths = []
     while True:
@@ -124,11 +124,11 @@ def _hierarchy(src, controller):
         if current == mount:
             break
         current = current.parent
-    return unified, paths, real_root
+    return unified, paths, apparent_root
 
 
-def _v2_missing_is_unconstrained(src, paths, index, controller, real_root):
-    # A controller's files do not exist at the real v2 root. At a child,
+def _v2_missing_is_unconstrained(src, paths, index, controller, apparent_root):
+    # A controller's files do not exist at the visible v2 root. At a child,
     # absence is meaningful only when its parent demonstrably did not enable
     # the controller. Missing or inaccessible evidence remains unknown.
     def controllers(path):
@@ -139,18 +139,18 @@ def _v2_missing_is_unconstrained(src, paths, index, controller, real_root):
     if controller not in controllers(paths[-1] + '/cgroup.controllers'):
         return False
     if index == len(paths) - 1:
-        return real_root
+        return apparent_root
     return controller not in controllers(paths[index + 1] + '/cgroup.subtree_control')
 
 
 def _memory_cgroup(src):
-    unified, paths, real_root = _hierarchy(src, 'memory')
+    unified, paths, apparent_root = _hierarchy(src, 'memory')
     limits, headrooms = [], []
     for index, path in enumerate(paths):
         try:
             limit_text = src.read(path + ('/memory.max' if unified else '/memory.limit_in_bytes')).strip()
         except FileNotFoundError:
-            if unified and _v2_missing_is_unconstrained(src, paths, index, 'memory', real_root):
+            if unified and _v2_missing_is_unconstrained(src, paths, index, 'memory', apparent_root):
                 continue
             raise
         # cgroup v1 expresses unlimited as a page-aligned near-LONG_MAX sentinel.
@@ -165,14 +165,14 @@ def _memory_cgroup(src):
 
 
 def _cpu_cgroup(src):
-    unified, paths, real_root = _hierarchy(src, 'cpu')
+    unified, paths, apparent_root = _hierarchy(src, 'cpu')
     quotas = []
     for index, path in enumerate(paths):
         if unified:
             try:
                 parts = src.read(path + '/cpu.max').split()
             except FileNotFoundError:
-                if _v2_missing_is_unconstrained(src, paths, index, 'cpu', real_root):
+                if _v2_missing_is_unconstrained(src, paths, index, 'cpu', apparent_root):
                     continue
                 raise
             if len(parts) != 2:
@@ -254,9 +254,10 @@ def probe(source=None):
     src = source or Source()
     result = {'schema': SCHEMA,
               'platform': {'os': None, 'architecture': None, 'supported': False},
-              'cpu': {'logical_count': None, 'affinity_count': None, 'features': None, 'quota_cores': None, 'cgroup_status': 'unknown'},
-              'memory': {'total_bytes': None, 'available_bytes': None, 'cgroup_limit_bytes': None,
-                         'cgroup_headroom_bytes': None, 'effective_available_bytes': None,
+              'cpu': {'logical_count': None, 'affinity_count': None, 'features': None,
+                      'visible_quota_cores': None, 'quota_cores': None, 'cgroup_status': 'unknown'},
+              'memory': {'total_bytes': None, 'available_bytes': None, 'visible_cgroup_limit_bytes': None,
+                         'visible_cgroup_headroom_bytes': None, 'effective_available_bytes': None,
                          'address_limit_bytes': None, 'cgroup_status': 'unknown'},
               'gpu': {'pci': {'status': 'unknown', 'counts': None},
                       'drm': {'status': 'unknown', 'counts': None}, 'backend_status': 'not_checked'}}
@@ -309,13 +310,13 @@ def probe(source=None):
     try:
         limit, headroom = _memory_cgroup(src)
         mem = result['memory']
-        mem.update(cgroup_limit_bytes=limit, cgroup_headroom_bytes=headroom, cgroup_status='observed')
-        if mem['available_bytes'] is not None:
-            mem['effective_available_bytes'] = min(mem['available_bytes'], headroom) if headroom is not None else mem['available_bytes']
+        mem.update(visible_cgroup_limit_bytes=limit, visible_cgroup_headroom_bytes=headroom, cgroup_status='visible_only')
+        # Even a mount rooted at "/" may be relative to a cgroup namespace.
+        # Neither visible headroom nor a system snapshot attests the full tree.
     except (OSError, ValueError, KeyError, UnicodeError):
         pass
     try:
-        result['cpu'].update(quota_cores=_cpu_cgroup(src), cgroup_status='observed')
+        result['cpu'].update(visible_quota_cores=_cpu_cgroup(src), cgroup_status='visible_only')
     except (OSError, ValueError, KeyError, UnicodeError):
         pass
     for name, path, drm in [('pci', '/sys/bus/pci/devices', False), ('drm', '/sys/class/drm', True)]:
@@ -330,11 +331,11 @@ def identity(inventory):
     """Digest stable, non-unique capability observations, excluding live limits."""
     obj = {'schema': inventory['schema'], 'platform': inventory['platform'],
            'memory_total_bytes': inventory['memory']['total_bytes'],
-           'memory_cgroup_limit_bytes': inventory['memory']['cgroup_limit_bytes'],
+           'memory_visible_cgroup_limit_bytes': inventory['memory']['visible_cgroup_limit_bytes'],
            'memory_cgroup_status': inventory['memory']['cgroup_status'],
            'cpu_logical_count': inventory['cpu']['logical_count'],
            'cpu_features': inventory['cpu']['features'],
-           'cpu_quota_cores': inventory['cpu']['quota_cores'],
+           'cpu_visible_quota_cores': inventory['cpu']['visible_quota_cores'],
            'cpu_cgroup_status': inventory['cpu']['cgroup_status'],
            'gpu': {'pci': inventory['gpu']['pci'], 'drm': inventory['gpu']['drm']}}
     raw = json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
