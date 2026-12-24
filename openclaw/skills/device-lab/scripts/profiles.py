@@ -48,7 +48,8 @@ def versions(profile):
     if workload == 'device-lab/gguf/1':
         packages = ['llama-cpp-python']
     elif workload == 'device-lab/onnx-classifier/1':
-        packages = ['numpy', 'onnx', *profile['space']['engine']]
+        packages = ['numpy', 'onnx', *('onnxruntime-gpu' if engine == 'onnxruntime-cuda'
+                                      else engine for engine in profile['space']['engine'])]
     else:
         return {}
     found = {}
@@ -60,12 +61,11 @@ def versions(profile):
     return found
 
 
-def plan(profile, *, cuda):
+def plan(profile, *, cuda, rocm=False):
     if profile is None:
-        return model.plan(cuda=cuda)
+        return model.plan(cuda=cuda, rocm=rocm)
     if name(profile) == LINEAR:
-        return model.private_plan(profile, cuda=cuda)
-    require(cuda is False, 'profile_cpu_only')
+        return model.private_plan(profile, cuda=cuda, rocm=rocm)
     return ADAPTERS[name(profile)].plan(profile)
 
 

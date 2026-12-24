@@ -14,10 +14,11 @@ CASES = 256
 SEEDS = (17, 29, 43, 101)
 
 
-def plan(*, cuda=False):
-    if type(cuda) is not bool:
-        raise ValueError('cuda must be a bool')
-    engines = ['dense', 'sparse'] + (['cuda-64', 'cuda-128'] if cuda else [])
+def plan(*, cuda=False, rocm=False):
+    if type(cuda) is not bool or type(rocm) is not bool:
+        raise ValueError('cuda and rocm must be bools')
+    engines = (['dense', 'sparse'] + (['cuda-64', 'cuda-128'] if cuda else [])
+               + (['rocm-64', 'rocm-128'] if rocm else []))
     base = {'engine': 'dense', 'precision': 'i16', 'context': 32,
             'memory': 'stream', 'batch': 32}
     return base, {'engine': engines, 'precision': ['i16', 'int8', 'int4'],
@@ -28,7 +29,7 @@ def plan(*, cuda=False):
 def _validate(config, split, seed):
     if type(config) is not dict:
         raise ValueError('config must be a dict')
-    base, axes = plan(cuda=True)
+    base, axes = plan(cuda=True, rocm=True)
     if set(config) != set(base):
         raise ValueError('config keys must match the plan')
     for key, choices in axes.items():
@@ -160,9 +161,9 @@ def _private_manifest(manifest):
     return weights, groups
 
 
-def private_plan(manifest, *, cuda=False):
+def private_plan(manifest, *, cuda=False, rocm=False):
     _private_manifest(manifest)
-    base, axes = plan(cuda=cuda)
+    base, axes = plan(cuda=cuda, rocm=rocm)
     base['context'] = 64
     # Distinct supplied sequences make the feature cache incapable of a hit.
     axes['context'] = [64]
@@ -235,8 +236,9 @@ def _run(weights, cases, config, digest, *, private):
                 if type(details) is not dict or any(type(k) is not str or type(v) not in (str, int, bool)
                                                     for k, v in details.items()):
                     raise ValueError('invalid kernel details')
-                expected = {'backend': 'cuda', 'variant': config['engine'],
-                            'synchronized': True, 'block_size': int(config['engine'][5:]),
+                backend, block = config['engine'].split('-')
+                expected = {'backend': backend, 'variant': config['engine'],
+                            'synchronized': True, 'block_size': int(block),
                             'parity_verified': True}
                 if any(details.get(k) != v or type(details.get(k)) is not type(v)
                        for k, v in expected.items()):
@@ -247,6 +249,10 @@ def _run(weights, cases, config, digest, *, private):
                     raise ValueError('invalid kernel accounting')
                 if details['dispatches'] != 1:
                     raise ValueError('invalid kernel dispatches')
+                if (details['reserve_bytes'] < 768 * 1024 * 1024 or
+                        details['free_bytes_before'] < details['reserve_bytes'] + details['workspace_bytes'] or
+                        details['total_bytes'] < details['free_bytes_before']):
+                    raise ValueError('invalid kernel reserve')
                 if not kernel_details:
                     kernel_details = dict(details)
                 else:

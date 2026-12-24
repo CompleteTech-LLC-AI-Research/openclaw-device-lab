@@ -79,3 +79,9 @@
 !/openclaw/skills/tests/test_engines.py
 !/openclaw/skills/tests/test_profiles.py
 !/openclaw/skills/device-lab/MODELS.md
+!/openclaw/skills/device-lab/scripts/hardware.py
+!/openclaw/skills/device-lab/scripts/routing.py
+!/openclaw/skills/device-lab/scripts/admission.py
+!/openclaw/skills/tests/test_hardware.py
+!/openclaw/skills/tests/test_routing.py
+!/openclaw/skills/tests/test_admission.py

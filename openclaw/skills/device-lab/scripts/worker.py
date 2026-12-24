@@ -10,24 +10,43 @@ import system_tuning as system
 def measure(payload):
     import resource
     from core import digest, require
+    import admission
+    import kernels
     import profiles
-
-    require(type(payload) is dict and set(payload) == {
-        'controls', 'config', 'split', 'seed', 'cuda', 'build', 'profile', 'binding',
-        'runtimes'}, 'invalid_request')
-    require(digest(payload['profile']) == payload['binding'], 'manifest_drift')
-    require(profiles.versions(payload['profile']) == payload['runtimes'], 'runtime_drift')
     from tune import build_digest
     require(payload['build'] == build_digest(), 'build_changed')
     require(digest(system.parent_state()) == payload['controls'], 'control_drift')
+    target = payload['backend']
+    common = {'controls', 'build', 'backend', 'device_index', 'kind'}
+    if payload['kind'] == 'probe':
+        require(set(payload) == common and target in ('cuda', 'rocm'), 'invalid_probe')
+        return {'probe': kernels.probe(target)}
+    require(payload['kind'] == 'arm' and set(payload) == common | {
+        'config', 'split', 'seed', 'device_key', 'profile', 'binding',
+        'runtimes'}, 'invalid_request')
+    require(digest(payload['profile']) == payload['binding'], 'manifest_drift')
+    require(profiles.versions(payload['profile']) == payload['runtimes'], 'runtime_drift')
     config, split, seed = payload['config'], payload['split'], payload['seed']
     controls, _ = system.control_space()
     settings = {k: config[k] for k in controls}
     profile = {k: v for k, v in config.items() if k not in controls}
-    if profile.get('engine') in ('cuda-64', 'cuda-128'):
-        require(payload['cuda'] is True, 'cuda_disabled')
+    require(target == admission.engine(profile), 'backend_mismatch')
+    if target == 'cpu':
+        require(payload['device_index'] is None and payload['device_key'] is None,
+                'invalid_device_selection')
     observed = system.apply_controls(settings)
+    if target != 'cpu':
+        before = kernels.probe(target)
+        require(before['device_key'] == payload['device_key'], 'device_changed')
     result = profiles.measure(payload['profile'], profile, split, seed)
+    result['details']['executed_backend'] = target
+    if target != 'cpu':
+        admission.validate_dispatch(profile, result['details'])
+        final = kernels.probe(target)
+        require(final['device_key'] == before['device_key'], 'device_changed')
+        result['details'].update(device_key=final['device_key'],
+                                 free_device_bytes_before=before['free_bytes'],
+                                 free_device_bytes_after=final['free_bytes'])
     # Check for runtime-induced drift even when the calculation was correct.
     after = system.parent_state()
     require(observed == {**settings, **after}, 'control_drift')

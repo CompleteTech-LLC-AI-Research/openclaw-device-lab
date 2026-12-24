@@ -6,16 +6,21 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core import Invalid, canonical, digest, require, vu_rate
 import profiles
 import search
-import system_tuning as system
+import admission
+import hardware
+import routing
+if sys.platform == 'linux':
+    import system_tuning as system
 
-SCHEMA = 'device-lab/tuning/1'
+SCHEMA = 'device-lab/tuning/2'
 FILES = ('core', 'search', 'model', 'kernels', 'system_tuning', 'worker', 'tune',
-         'profiles', 'engines', 'gguf_adapter')
+         'profiles', 'engines', 'gguf_adapter', 'hardware', 'routing', 'admission')
 GOOD_STOPS = ('trial_limit', 'plateau', 'space_exhausted')
 MAX_LOG = 32 * 1024 * 1024
 
@@ -83,6 +88,7 @@ def replay(stream, expected_tip):
     chain = Evidence()
     header = report = None
     events = []
+    probes = []
     remaining = MAX_LOG
     while raw := stream.readline(remaining + 1):
         remaining -= len(raw)
@@ -91,8 +97,11 @@ def replay(stream, expected_tip):
         require(type(line) is dict and type(line.get('data')) is dict, 'invalid_log')
         data, kind = line['data'], line['kind']
         require(canonical(chain.add(kind, data)) + b'\n' == raw, 'invalid_chain')
-        if chain.seq == 1:
-            require(kind == 'plan' and data['schema'] == SCHEMA, 'invalid_plan')
+        if header is None and kind in ('probe_begin', 'probe_end'):
+            probes.append((kind, data))
+        elif header is None:
+            require(kind == 'plan' and data['schema'] in ('device-lab/tuning/1', SCHEMA),
+                    'invalid_plan')
             header = data
         elif kind == 'event':
             events.append(data)
@@ -100,7 +109,7 @@ def replay(stream, expected_tip):
             report = data
         else:
             raise Invalid('invalid_record')
-    require(header is not None, 'empty_log')
+    require(header is not None or probes, 'empty_log')
     if expected_tip is not None:
         require(expected_tip == chain.tip, 'tip_mismatch')
     if report is None:
@@ -111,29 +120,46 @@ def replay(stream, expected_tip):
     report['events'] = events
     require(canonical(report['plan']) == canonical(header['plan']) and
             search.verify_report(report), 'replay_failed')
+    if header['schema'] == SCHEMA:
+        admission.validate_route(header, probes, events)
+        require(hardware.identity(header['hardware']) == header['capability_sha256'],
+                'capability_mismatch')
+    else:
+        require(not probes, 'unexpected_probes')
     try:
-        matches = build_digest() == header['build']
+        matches = header['schema'] == SCHEMA and build_digest() == header['build']
     except (Invalid, OSError):
         matches = False
     result = summary(report)
     if not matches:
         result['recommendation'] = None
+    selected = admission.engine(result['recommendation']) if result['recommendation'] else None
     emit(dict(status='replayed' if matches else 'installation_hold', tip=chain.tip,
-              schema=SCHEMA, workload=header['workload'], matches_install=matches, **result))
+              schema=header['schema'], workload=header['workload'], matches_install=matches,
+              selected_backend=selected, selection=header.get('route', {}).get('selection'), **result))
     return 0 if matches and report['stop'] in GOOD_STOPS else 3
 
 
 def campaign(args):
     require(sys.platform == 'linux' and os.geteuid() != 0, 'unprivileged_linux_required')
     profile = profiles.read(sys.stdin.buffer, args.manifest_sha256)
-    base, space = profiles.plan(profile, cuda=args.cuda)
+    mode = 'auto-cuda' if args.cuda else (args.backend or 'cpu')
+    base, space = profiles.plan(profile, cuda=mode in ('cuda', 'auto', 'auto-cuda'),
+                               rocm=mode in ('rocm', 'auto'))
+    if args.cuda:
+        require(any(routing.backend(e) == 'cuda' for e in space.get('engine', [])),
+                'no_cuda_engine')
     defaults, controls = system.control_space()
     base.update(defaults)
     space.update(controls)
     if args.axes is not None:
         axes = args.axes.split(',')
         require(len(set(axes)) == len(axes) and set(axes) <= space.keys(), 'invalid_axes')
-        space = {k: choices if k in axes else [base[k]] for k, choices in space.items()}
+        if 'engine' not in axes and mode in ('cuda', 'rocm'):
+            pinned, _, _ = routing.choose(base, space, mode)
+            space['engine'] = [base['engine'], pinned['engine']]
+        space = {k: choices if k in axes or (k == 'engine' and mode in ('cuda', 'rocm'))
+                 else [base[k]] for k, choices in space.items()}
     plan = dict(base=base, space=space, max_trials=0 if args.action == 'baseline' else args.trials,
                 seconds=args.seconds, plateau=args.plateau, min_gain_pct=args.gain_pct,
                 max_peak_bytes=args.peak_mib * 1024 * 1024)
@@ -148,36 +174,54 @@ def campaign(args):
             return 2
     build = build_digest()
     state = digest(system.parent_state())
+    masks = system.visibility_digest()
+    inventory = hardware.probe()
+    capability = hardware.identity(inventory)
+    evidence = Evidence()
+    start = time.monotonic_ns()
+    plan['base'], plan['space'], route = admission.prepare(
+        base, space, mode, args.device_index,
+        run=None if args.action == 'plan' else system.run_worker, emit=evidence.send,
+        deadline=start + plan['seconds'] * 1_000_000_000, build=build, state=state)
+    search.validate_plan(**plan)
     header = dict(schema=SCHEMA, build=build, workload=profiles.name(profile),
                   manifest_sha256=args.manifest_sha256, binding=digest(profile),
                   missing_confirmations=missing, runtimes=profiles.versions(profile),
-                  controls=state, python=list(sys.version_info[:3]), cuda_requested=args.cuda,
+                  hardware=inventory, capability_sha256=capability, route=route,
+                  controls=state, masks_sha256=masks, python=list(sys.version_info[:3]),
                   utc=datetime.now(timezone.utc).isoformat(), plan=plan)
     if args.action == 'plan':
         emit(header)
         return 0
-    evidence = Evidence()
     evidence.send('plan', header)
 
     def unchanged():
         try:
             return (build_digest() == build and digest(system.parent_state()) == state
+                    and system.visibility_digest() == masks
                     and profiles.versions(profile) == header['runtimes'])
         except (Invalid, OSError):
             return False
 
     def runner(config, split, seed, timeout_s):
         require(unchanged(), 'drift')
-        payload = dict(controls=state, build=build, config=config, split=split,
-                       seed=seed, cuda=args.cuda, profile=profile, binding=header['binding'],
+        target = admission.engine(config)
+        require(target in route['selection']['permitted_backends'], 'backend_not_admitted')
+        payload = dict(kind='arm', backend=target, controls=state, build=build, config=config, split=split,
+                       device_index=args.device_index if target != 'cpu' else None,
+                       device_key=route['probes'].get(target, {}).get('device_key'),
+                       seed=seed, profile=profile, binding=header['binding'],
                        runtimes=header['runtimes'])
         result = system.run_worker(payload, min(300, timeout_s))
         if not unchanged():
             return {'error': 'control_drift', 'restored': False}
         return result
 
-    report = search.search(**plan, runner=runner, on_event=lambda e: evidence.send('event', e))
-    if not unchanged():
+    # Include admission and selection in the wall budget and evidence replay.
+    first_tick = [start]
+    report = search.search(**plan, runner=runner, on_event=lambda e: evidence.send('event', e),
+                           clock=lambda: first_tick.pop() if first_tick else time.monotonic_ns())
+    if not unchanged() or hardware.identity(hardware.probe()) != capability:
         evidence.send('event', {'kind': 'drift_hold'})
         return 3
     # Emit events once. Replay restores them before independently walking every arm.
@@ -189,16 +233,21 @@ def campaign(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest='action', required=True)
+    sub.add_parser('detect', allow_abbrev=False, help='passive hardware inventory with no GPU initialization')
     verify = sub.add_parser('verify', allow_abbrev=False, help='replay stdin without invoking a worker')
     verify.add_argument('--tip', help='optional independent final record SHA-256')
     for action in ('plan', 'baseline', 'run'):
         p = sub.add_parser(action, allow_abbrev=False)
+        policy = p.add_mutually_exclusive_group()
+        policy.add_argument('--backend', choices=('cpu', 'auto', 'cuda', 'rocm'),
+                            help='CPU by default, auto compares authorized GPUs, pins refuse fallback')
+        p.add_argument('--device-index', type=int, help='GPU ordinal within current visibility masks')
         if action != 'baseline':
             p.add_argument('--trials', type=int, default=12)
             p.add_argument('--plateau', type=int, default=10)
             p.add_argument('--gain-pct', type=int, default=5)
             p.add_argument('--axes', help='comma-separated subset of plan fields')
-            p.add_argument('--cuda', action='store_true', help='include optional CUDA kernel candidates')
+            policy.add_argument('--cuda', action='store_true', help='legacy opt-in CPU plus CUDA')
         else:
             p.set_defaults(trials=0, plateau=1, gain_pct=5, axes=None, cuda=False)
         p.add_argument('--seconds', type=int, default=60)
@@ -207,9 +256,16 @@ def main():
         p.add_argument('--peak-mib', type=int, default=512, help='per-worker peak RSS rejection limit')
     args = parser.parse_args()
     try:
+        if args.action == 'detect':
+            inventory = hardware.probe()
+            emit(dict(hardware=inventory, capability_sha256=hardware.identity(inventory)))
+            return 0
         if args.action == 'verify':
             return replay(sys.stdin.buffer, args.tip)
         return campaign(args)
+    except routing.RoutingError as exc:
+        print('Backend selection refused. ' + str(exc), file=sys.stderr)
+        return 3
     except KeyboardInterrupt:
         print('Interrupted. Retain the partial evidence and verify cleanup.', file=sys.stderr)
         return 130

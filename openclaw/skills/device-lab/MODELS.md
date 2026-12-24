@@ -61,6 +61,8 @@ Limit the experiment with `--axes variant` to compare artifact encodings or `--a
 
 ## ONNX text classifiers
 
+For optional NVIDIA acceleration include `onnxruntime-cuda` alongside a CPU baseline in the pinned engine list. Provision a compatible `onnxruntime-gpu` distribution and CUDA-enabled CuPy in the isolated environment. With explicit GPU permission use `--backend auto --axes engine` for a comparison, or `--backend cuda` for a strict pin. CUDA uses runtime ordinal zero after mask selection. The loader disables fallback and checks execution events for every model call. Missing evidence or CPU graph placement rejects the arm. Profiling, graph setup and teardown count toward occupied time. Profile files stay in private worker scratch. Reserve sufficient memory independently for the graph. Free-memory checks cannot prove the high-water mark. OpenVINO and GGUF remain CPU-only.
+
 Provision `onnx`, `numpy` and the selected CPU runtimes (`onnxruntime`, `openvino`). Supply a self-contained graph up to 512 MiB per entry. Use rank-two int64 inputs `input_ids`, `attention_mask` and optionally `token_type_ids` (all zeros). Provide one rank-two output with a single row of class scores. The expected class must be the unique highest score. Use the correct pad token. Real artifact digests and pre-tokenized cases replace all example values.
 
 ```json
@@ -86,4 +88,4 @@ Use `--axes engine` to compare CPU engines with identical bytes. For `--axes mod
 
 Use `device-lab/linear/1` for an externally trained four-class classifier. Supply `weights` as four different nonzero rows of 1,024 signed integers from −7 to 7 and `cases` with rows of the form `{"tokens":[2,12,17],"label":2}`. Use between 1 and 64 token IDs from 0 to 1023, and a label from 0 to 3. The classifier scores occurrence counts against each weight row and chooses the first highest class. Reordering one bag of tokens does not create a fresh case.
 
-CPU dense and sparse engines run with stock Python. Compare lossless integer packing via `--axes precision`. Context and cache remain fixed for this profile. Only include CUDA engines with an explicit `--cuda` request on a permitted GPU worker. Hardware support and gains remain unknown until those trials succeed.
+CPU dense and sparse engines run with stock Python. Compare lossless integer packing via `--axes precision`. Context and cache remain fixed for this profile. CUDA and ROCm variants require an explicit GPU request and a matching CuPy runtime. Hardware support and gains remain unknown until those trials succeed.
