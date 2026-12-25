@@ -130,13 +130,14 @@ propagates without changing the tip or log, even if the caller skipped the
    for independent reconciliation. Never initialize over it.
 
 A pre-lease rejection closes through `after` and a disposition. After a lease and
-before a snapshot, mutation is prohibited; require independent `unchanged` proof
+before a snapshot, mutation is prohibited. Require independent `unchanged` proof
 with null readback, else quarantine. With a snapshot, record `match` against entry
 or quarantine. Missing reconciliation blocks another lease for the same target or
-group. Only after reconciliation can a new candidate use a fresh measurement, job,
-lease and higher fence. The journal checks **reported** state, not signature validity,
-lease enforcement or actual restoration; the external controller must independently
-validate every receipt and fence before acting.
+group. A grade correction removes the prior disposition and blocks conflicting leases
+until a new disposition is recorded. Only after reconciliation can a new candidate
+use a fresh measurement, job, lease and higher fence. The journal checks
+**reported** state. The external controller must independently verify signatures,
+lease enforcement, restoration, receipts and fences before acting.
 
 The local tip detects log-only rewriting and truncation. A party controlling both
 files can roll both back; compare `verify(expected_tip=...)` with a separately

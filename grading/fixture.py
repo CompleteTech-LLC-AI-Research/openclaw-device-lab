@@ -87,20 +87,30 @@ class Fixture:
         # the same target or group remains pending until next_decision, even
         # after restoration or recovery. _start rechecks the single writer's pin.
         targets = {self._key + '.' + lane for lane in LANES}
-        groups, leases = {}, {}
+        contexts, leases = {}, {}
+        dispositions, corrections = set(), set()
         for record in journal.records():
             event = record['event']
             mid = event['measurement_id']
             if mid.startswith(self._key + '.'):
                 raise PermissionError('family reservation already spent')
             if event['kind'] == 'before':
-                groups[mid] = event['data']['device_group']
+                contexts[mid] = event['data']
             elif event['kind'] == 'lease':
                 leases[mid] = event['data']['target_id']
             elif event['kind'] == 'next_decision':
-                leases.pop(mid, None)
-        if any(groups[mid] == _DEVICE_GROUP or target in targets for mid, target in leases.items()):
+                dispositions.add(mid)
+            elif event['kind'] == 'correction':
+                dispositions.discard(mid)
+                corrections.add(mid)
+        if any(mid not in dispositions and
+               (contexts[mid]['device_group'] == _DEVICE_GROUP or target in targets)
+               for mid, target in leases.items()):
             raise Invalid('unreconciled lease')
+        # _check_attempt requires the original fixture grade for every lane in
+        # this split. A new disposition clears the lease but cannot restore it.
+        if any(_family(mid, contexts[mid]) == split for mid in corrections):
+            raise IntegrityError('incompatible fixture history')
         self._rubric = _rubric()
         self._summaries = []
         self._now = 0

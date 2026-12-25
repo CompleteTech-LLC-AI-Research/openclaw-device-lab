@@ -398,6 +398,33 @@ class ProjectionTests(Synthetic):
         self.assertEqual(f.view(f.review())['confirmed_frontier'], [1])
         self.assertEqual(Journal(f.base, 'live').verify(), f.last)
 
+    def test_corrected_disposition_blocks_conflicting_leases_until_closed(self):
+        f = self.new()
+        f.complete()
+        corrected = f.send('correction', {'reason': 'regrade', 'supersedes': f.hashes['grade'],
+                                           'grade': grade(verdict='fail')})
+        for group, target in (('other-group', 'synthetic-target'),
+                              ('synthetic-group', 'other-target')):
+            f.begin(device_group=group)
+            f.request()
+            with self.assertRaisesRegex(Invalid, 'unreconciled lease'):
+                f.lease(target_id=target)
+            f.send('after', empty('no_run'))
+            f.close()
+        f.begin(device_group='other-group')
+        f.request()
+        f.lease(target_id='other-target')
+        f.send('after', empty('interrupted'))
+        f.send('restoration', {'status': 'unchanged', 'readback': None, 'proof': h('restore')})
+        f.close()
+        latest_arm = f.arm
+        f.arm, f.last = 1, corrected
+        f.close()
+        f.arm = latest_arm
+        f.begin()
+        f.request()
+        f.lease()
+
     def test_exact_frontier_is_cohort_local(self):
         f = self.new('live')
         f.complete()

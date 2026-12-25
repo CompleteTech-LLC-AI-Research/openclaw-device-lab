@@ -177,6 +177,12 @@ returns compact JSON bytes (sorted keys, ASCII escapes, no trailing newline).
   does not imply that this is the first run. Every export checks the pinned
   journal, same-family lifecycle and projection, and the current pair's proofs.
 
+A grade correction requires a new disposition before a conflicting lease can
+be recorded. The paired fixture also requires the original grade for every
+lane in its family. A correction in that family blocks a new run before the
+fixture records any intent, even after a new disposition. Preserve the journal.
+Other families remain subject to their own reservation and lease checks.
+
 ### Exact numbers and reader migration
 
 Ratios are reduced `[numerator, denominator]` arrays of JSON integers, not

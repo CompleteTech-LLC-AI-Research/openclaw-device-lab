@@ -626,6 +626,53 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(history[LANES[0]]['failed_occupied_ns'], 80_000_000_000)
         self.assertEqual(json.loads(exercise(self.journal, split='confirmation'))['family'], 'confirmation')
 
+    def test_corrected_disposition_preflight_spends_nothing_until_closed(self):
+        exercise(self.journal)
+        records = self.journal.records()
+        original_grade = next(r for r in records if r['event']['kind'] == 'grade')
+        mid = original_grade['event']['measurement_id']
+        closed = next(r for r in records if r['event']['measurement_id'] == mid
+                      and r['event']['kind'] == 'next_decision')
+        event = original_grade['event']
+        correction = self.journal.append(event | {
+            'event_id': mid + '.correction', 'kind': 'correction', 'cause': closed['digest'],
+            'data': {'reason': 'regrade', 'supersedes': original_grade['digest'],
+                     'grade': event['data']}})
+        self._assert_lease_refusal()
+        self._assert_lease_refusal('development', run=2)
+        self.journal.append(closed['event'] | {
+            'event_id': mid + '.next_decision.corrected', 'cause': correction})
+        tip = self.journal.verify()
+        objects = set((self.base / 'fixture' / 'raw').iterdir())
+        with self.assertRaisesRegex(IntegrityError, 'incompatible fixture history'):
+            Fixture(self.journal, 'development', run=2)
+        self.assertEqual(self.journal.verify(), tip)
+        self.assertEqual(set((self.base / 'fixture' / 'raw').iterdir()), objects)
+        self.assertEqual(json.loads(exercise(self.journal, split='confirmation'))['family'],
+                         'confirmation')
+
+    def test_corrected_disposition_preflight_blocks_same_target_in_other_group(self):
+        from measurement.tests.support import Flow, grade
+
+        self.base = self.base / 'other-group'
+        self.base.mkdir()
+        f = Flow(self.base, 'fixture')
+        self.journal = f.j
+        f.begin(device_group='other-group')
+        f.request()
+        f.lease(target_id='p18.confirmation.' + LANES[0])
+        f.arm_snapshot()
+        f.action()
+        f.send('after', f.result())
+        f.restore()
+        f.send('grade', grade())
+        f.close()
+        f.send('correction', {'reason': 'regrade', 'supersedes': f.hashes['grade'],
+                              'grade': grade(verdict='fail')})
+        self._assert_lease_refusal()
+        # A different target and group is still usable.
+        Fixture(self.journal, 'development', run=2)
+
     def test_abandoned_lease_requires_reconciled_abort_before_one_confirmation(self):
         from unittest.mock import patch
         from measurement import Interrupted

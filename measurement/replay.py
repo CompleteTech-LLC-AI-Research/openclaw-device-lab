@@ -18,7 +18,6 @@ class Attempt:
         self.corrections = 0
         self.stage = 'new'
         self.last = None
-        self.reconciled = False
 
     def _after(self, event, realm):
         d = event['data']
@@ -164,7 +163,6 @@ class Attempt:
                 if self.stage == 'reviewed' and self.data['confirmation']['status'] == 'confirmed':
                     choices.add('retain')
             require(d['choice'] in choices, 'invalid disposition')
-            self.reconciled = True
             self.stage = 'closed'
         elif kind == 'revoke':
             require('revoke' not in self.data, 'already revoked')
@@ -221,7 +219,7 @@ class History:
             require(data['lease_id'] not in self.leases and
                     data['fence'] > self.fences.get(target, 0), 'lease or fence reuse')
             for other in self.attempts.values():
-                if 'lease' in other.data and not other.reconciled:
+                if 'lease' in other.data and 'next_decision' not in other.data:
                     require(other.data['lease']['target_id'] != target and
                             other.context['device_group'] != attempt.context['device_group'],
                             'unreconciled lease')
